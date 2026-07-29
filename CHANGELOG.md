@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 - **A page omitting `warnings` or `stats` no longer fails the whole query.** `Stat` now derives `Default` and defaults as a whole, and `QueryResult::stats` / `warnings` are defaulted. `id` and `info_uri` stay required. Upstreamed from the Stackable fork (Malte Sander, Stackable)
 - Spooled segment fetches now honour the client's `RetryPolicy`: transient object-storage failures (502/503/504, connect/timeout) are retried per segment; terminal responses such as an expired presigned URL (403) still fail fast. Upstreamed from the Stackable fork (Malte Sander, Stackable)
 - A failed spooled-segment fetch keeps its error class: `fetch_segments` no longer wraps every per-segment failure in `Error::InternalError`, so an expired presigned URL arrives as `Error::HttpNotOk(403, ..)`. Upstreamed from the Stackable fork (Malte Sander, Stackable)
+- **Presigned segment URLs no longer leak into logs and error messages.** A spooled segment URI carries its credential in the query string (`X-Amz-Signature` and friends); it was written verbatim into fetch/acknowledge log lines and failed-fetch errors. The query string is now redacted at each point, including inside the `reqwest` error; the error class is unchanged. Upstreamed from the Stackable fork (Malte Sander, Stackable)
 
 ### Deprecated
 - `error::TrinoRetryResult` and `error::TrinoStats` — unused, still `pub` (so not a breaking change), removal planned for the next major release
