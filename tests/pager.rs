@@ -303,7 +303,7 @@ async fn get_all_accepts_mixed_protocols() {
     .await;
     Mock::given(method("GET"))
         .and(path("/segments/0"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([[3],[4],[5]])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([[3], [4], [5]])))
         .mount(&server)
         .await;
 
