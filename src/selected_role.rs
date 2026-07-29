@@ -2,14 +2,14 @@ use regex::Regex;
 use std::fmt::Display;
 use std::sync::LazyLock;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RoleType {
     Role,
     All,
     None,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectedRole {
     pub ty: RoleType,
     pub role: Option<String>,
