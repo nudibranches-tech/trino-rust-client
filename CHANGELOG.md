@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 - `Client::execute` no longer returns `Error::InternalError("No next URI available for execution result")` when the first response carries no `next_uri`
 - **A page omitting `warnings` or `stats` no longer fails the whole query.** `Stat` now derives `Default` and defaults as a whole, and `QueryResult::stats` / `warnings` are defaulted. `id` and `info_uri` stay required. Upstreamed from the Stackable fork (Malte Sander, Stackable)
 - Spooled segment fetches now honour the client's `RetryPolicy`: transient object-storage failures (502/503/504, connect/timeout) are retried per segment; terminal responses such as an expired presigned URL (403) still fail fast. Upstreamed from the Stackable fork (Malte Sander, Stackable)
+- A failed spooled-segment fetch keeps its error class: `fetch_segments` no longer wraps every per-segment failure in `Error::InternalError`, so an expired presigned URL arrives as `Error::HttpNotOk(403, ..)`. Upstreamed from the Stackable fork (Malte Sander, Stackable)
 
 ### Deprecated
 - `error::TrinoRetryResult` and `error::TrinoStats` — unused, still `pub` (so not a breaking change), removal planned for the next major release
