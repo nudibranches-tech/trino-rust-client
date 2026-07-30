@@ -62,8 +62,11 @@ impl SpooledData {
 
         for (idx, segment) in self.segments.iter().enumerate() {
             match segment {
-                Segment::Inlined { data, .. } => {
-                    let decompressed = decode_inline_segment(data, &self.encoding)?;
+                Segment::Inlined { data, metadata, .. } => {
+                    let size = metadata
+                        .uncompressed_size()
+                        .and_then(|size| usize::try_from(size).ok());
+                    let decompressed = decode_inline_segment(data, &self.encoding, size)?;
                     let rows: Vec<T> = serde_json::from_str(&decompressed).map_err(|e| {
                         Error::Decode(format!("Failed to parse segment {} JSON: {}", idx, e))
                     })?;
