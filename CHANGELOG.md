@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 
 ### Changed
 - `Client::execute` makes one HTTP request fewer: the final page is read from its pagination loop instead of being re-fetched
+- Updated the `zstd` requirement (spooling) from 0.13 to 0.14, picking up fixes for published security advisories — thanks Andrew Kenworthy (Stackable)
+- Raised the minimum supported Rust version (MSRV) from **1.88** to **1.89**: `uuid` 1.29 requires rustc 1.89, which broke the MSRV CI job on every PR
 
 ### Deprecated
 - `error::TrinoRetryResult` and `error::TrinoStats` — unused, still `pub` (so not a breaking change), removal planned for the next major release
