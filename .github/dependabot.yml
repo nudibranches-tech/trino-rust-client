@@ -27,6 +27,10 @@ updates:
   directory: "/"
   schedule:
     interval: weekly
+  ignore:
+  # The pinned toolchain in ci.yaml IS the MSRV and must match `rust-version`
+  # in Cargo.toml; it is bumped deliberately, never by Dependabot.
+  - dependency-name: "dtolnay/rust-toolchain"
   labels:
   - "deps:ci"
   commit-message:
