@@ -461,13 +461,24 @@ impl ClientBuilder {
 
         #[cfg(feature = "spooling")]
         let segment_fetcher = {
-            let mut fetcher = self.segment_fetcher.unwrap_or_else(|| {
-                let mut f = SegmentFetcher::new(client.clone());
-                if let Some(max_concurrent) = self.max_concurrent_segments {
-                    f = f.with_max_concurrent(max_concurrent);
+            let mut fetcher = match self.segment_fetcher {
+                Some(fetcher) => fetcher,
+                None => {
+                    // Not `client.clone()`: segments come from object storage,
+                    // which the coordinator's trust settings do not describe.
+                    let http = segment_http_client(
+                        root_cert,
+                        self.tls_verification,
+                        self.proxy.as_ref(),
+                        session.client_request_timeout,
+                    )?;
+                    let mut f = SegmentFetcher::new(http);
+                    if let Some(max_concurrent) = self.max_concurrent_segments {
+                        f = f.with_max_concurrent(max_concurrent);
+                    }
+                    f
                 }
-                f
-            });
+            };
             // Applies to a caller-supplied fetcher too: one policy per client.
             fetcher.set_retry_policy(retry.clone());
             fetcher
@@ -484,6 +495,62 @@ impl ClientBuilder {
         };
 
         Ok(cli)
+    }
+}
+
+/// The HTTP client the default [`SegmentFetcher`] downloads spooled segments
+/// with.
+///
+/// Segments are served by object storage (S3, MinIO, GCS, ...) through
+/// presigned URLs, not by the coordinator, so the coordinator's TLS settings
+/// cannot be reused as they are:
+///
+/// - A named root certificate is the coordinator's *whole* trust store, which
+///   would leave a publicly issued bucket certificate untrusted. Here it is
+///   merged with the platform's roots instead, so both a public-CA endpoint and
+///   an in-cluster store signed by the same private CA as the coordinator
+///   verify.
+/// - [`TlsVerification::CaOnly`] relaxes the hostname check for the
+///   coordinator only. Segment hosts always get the full check.
+/// - [`TlsVerification::None`] is the caller turning verification off
+///   altogether, and still applies.
+///
+/// The client certificate is not presented to object storage. The proxy and
+/// the request timeout carry over.
+#[cfg(feature = "spooling")]
+fn segment_http_client(
+    root_cert: Option<&crate::ssl::Certificate>,
+    verification: TlsVerification,
+    proxy: Option<&Proxy>,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let base = || -> Result<reqwest::ClientBuilder> {
+        let mut builder = reqwest::ClientBuilder::new().timeout(timeout);
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy.to_reqwest()?);
+        }
+        Ok(builder)
+    };
+
+    if verification == TlsVerification::None {
+        return Ok(base()?.tls_danger_accept_invalid_certs(true).build()?);
+    }
+    let Some(root) = root_cert else {
+        return Ok(base()?.build()?);
+    };
+    match base()?.tls_certs_merge([root.0.clone()]).build() {
+        Ok(client) => Ok(client),
+        // Merging extra roots into the platform verifier is not supported on
+        // every target (Android, for one). Platform roots alone still verify a
+        // publicly issued segment host.
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "cannot add the configured root certificate to the platform trust store \
+                 for spooled segment fetches; using the platform roots alone"
+            );
+            Ok(base()?.build()?)
+        }
     }
 }
 

@@ -17,8 +17,12 @@ pub enum TlsVerification {
     /// only permits skipping hostname verification when the trust store is
     /// supplied explicitly, which excludes the platform's own roots. Building
     /// a client in this mode without one is an [`Error::Tls`].
+    ///
+    /// Only the coordinator's hostname check is relaxed: spooled segments
+    /// fetched from object storage are always verified in full.
     CaOnly,
-    /// Verify nothing — any certificate is accepted. Test environments only.
+    /// Verify nothing — any certificate is accepted, from the coordinator and
+    /// from the object storage serving spooled segments. Test environments only.
     None,
 }
 
@@ -76,6 +80,11 @@ impl Ssl {
     /// private CA is a pin, and a pin that still accepted every public CA
     /// would not be one. A coordinator with a publicly issued certificate
     /// needs no root certificate at all.
+    ///
+    /// With the `spooling` feature, spooled segments are fetched from object
+    /// storage under the platform's roots *plus* this certificate, with full
+    /// hostname verification whatever the [`TlsVerification`] mode (short of
+    /// `None`): the pin is the coordinator's, not the bucket's.
     pub fn root_cert(mut self, cert: Certificate) -> Self {
         self.root_cert = Some(cert);
         self
