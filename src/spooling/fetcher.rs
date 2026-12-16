@@ -76,9 +76,25 @@ pub struct SegmentBytes {
     pub uncompressed_size: Option<usize>,
 }
 
+/// How many redirects a segment download follows before giving up. Trino
+/// issues at most one (to a worker or to object storage).
+const MAX_SEGMENT_REDIRECTS: usize = 5;
+
+/// The coordinator's own client, for segment and acknowledgement URIs that
+/// point back at the coordinator.
+#[derive(Clone)]
+struct CoordinatorRoute {
+    client: Client,
+    origin: url::Origin,
+}
+
 // Fetcher for segments with the spooling protocol
 pub struct SegmentFetcher {
     http_client: Client,
+    /// Set for the fetcher [`ClientBuilder`](crate::client::ClientBuilder)
+    /// builds by default. Both clients then leave redirects to the fetcher,
+    /// so every hop is sent with the client for its own origin.
+    coordinator: Option<CoordinatorRoute>,
     max_concurrent_segments: usize,
     retry: RetryPolicy,
 }
@@ -88,8 +104,35 @@ impl SegmentFetcher {
     pub fn new(http_client: Client) -> Self {
         Self {
             http_client,
+            coordinator: None,
             max_concurrent_segments: default_max_concurrent_segments(),
             retry: RetryPolicy::default(),
+        }
+    }
+
+    /// Send requests whose origin (scheme, host, port) is the coordinator's
+    /// through `client`, and follow redirects here rather than in reqwest.
+    ///
+    /// Trino's `ackUri` always points at the coordinator, and so does the
+    /// segment `uri` under the `COORDINATOR_PROXY` and `WORKER_PROXY`
+    /// retrieval modes and on the first hop of `COORDINATOR_STORAGE_REDIRECT`.
+    /// Those requests need the coordinator's TLS settings (a pinned root,
+    /// `CaOnly`, the client certificate); object storage needs the platform's
+    /// roots. Both clients must be built with
+    /// [`redirect::Policy::none`](reqwest::redirect::Policy::none).
+    pub(crate) fn route_coordinator(mut self, client: Client, coordinator_url: &url::Url) -> Self {
+        self.coordinator = Some(CoordinatorRoute {
+            client,
+            origin: coordinator_url.origin(),
+        });
+        self
+    }
+
+    /// The client for a request to `url`.
+    fn client_for(&self, url: &url::Url) -> &Client {
+        match &self.coordinator {
+            Some(route) if url.origin() == route.origin => &route.client,
+            _ => &self.http_client,
         }
     }
 
@@ -198,26 +241,10 @@ impl SegmentFetcher {
     ) -> Result<Vec<u8>> {
         tracing::debug!("Fetching spooled segment from: {}", redact_uri(uri));
 
-        // Build GET request with optional headers
-        let mut request = self.http_client.get(uri);
-
-        // Apply headers if provided
-        if let Some(headers_map) = headers {
-            for (key, values) in headers_map {
-                for value in values {
-                    request = request.header(key, value);
-                }
-            }
-        }
-
-        // Execute GET request to the signed URI
         // NOTE: For local Docker testing, the client must be able to resolve
         // the storage hostname (e.g., 'minio') used in the URI. In production,
         // clients and Trino should share the same network view of storage endpoints.
-        // Keep the reqwest error class intact: the retry predicate matches on
-        // `Error::HttpError` / `Error::HttpNotOk`, so wrapping this in a
-        // stringly `InternalError` would silently make every failure terminal.
-        let response = request.send().await.map_err(redact_reqwest_url)?;
+        let response = self.send_following_redirects(uri, headers).await?;
 
         // Check status
         if !response.status().is_success() {
@@ -271,6 +298,55 @@ impl SegmentFetcher {
         Ok(decompressed_data)
     }
 
+    /// GET `uri` with the segment's headers. With a coordinator route, each
+    /// redirect hop is re-sent with the client for its own origin (and the
+    /// same segment headers, as Trino's Java client does); without one,
+    /// reqwest follows redirects itself.
+    async fn send_following_redirects(
+        &self,
+        uri: &str,
+        headers: Option<&HashMap<String, Vec<String>>>,
+    ) -> Result<reqwest::Response> {
+        let mut url = url::Url::parse(uri).map_err(|e| {
+            Error::Protocol(format!("invalid segment URI {}: {e}", redact_uri(uri)))
+        })?;
+        for _ in 0..=MAX_SEGMENT_REDIRECTS {
+            let mut request = self.client_for(&url).get(url.clone());
+            if let Some(headers_map) = headers {
+                for (key, values) in headers_map {
+                    for value in values {
+                        request = request.header(key, value);
+                    }
+                }
+            }
+            // Keep the reqwest error class intact: the retry predicate matches
+            // on `Error::HttpError` / `Error::HttpNotOk`, so wrapping this in a
+            // stringly `InternalError` would silently make every failure terminal.
+            let response = request.send().await.map_err(redact_reqwest_url)?;
+            if self.coordinator.is_none() || !response.status().is_redirection() {
+                return Ok(response);
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+            else {
+                return Ok(response);
+            };
+            url = url.join(location).map_err(|e| {
+                Error::Protocol(format!(
+                    "segment {} redirected to an invalid location: {e}",
+                    redact_uri(url.as_str())
+                ))
+            })?;
+            tracing::debug!("Segment redirected to {}", redact_uri(url.as_str()));
+        }
+        Err(Error::Protocol(format!(
+            "segment {} redirected more than {MAX_SEGMENT_REDIRECTS} times",
+            redact_uri(uri)
+        )))
+    }
+
     /// Acknowledge a segment after successful download
     /// This is best-effort and non-fatal - failures are logged but don't prevent data retrieval
     async fn acknowledge_segment(
@@ -282,7 +358,10 @@ impl SegmentFetcher {
 
         // GET, as Trino serves it (`CoordinatorSegmentResource`'s
         // `@GET /v1/spooled/ack/{identifier}`) and its Java client sends it.
-        let mut request = self.http_client.get(ack_uri);
+        let url = url::Url::parse(ack_uri).map_err(|e| {
+            Error::Protocol(format!("invalid ack URI {}: {e}", redact_uri(ack_uri)))
+        })?;
+        let mut request = self.client_for(&url).get(url);
 
         // Apply headers if provided
         if let Some(headers_map) = headers {

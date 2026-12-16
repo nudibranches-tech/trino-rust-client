@@ -322,6 +322,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Fetch spooled segments with `segment_fetcher` instead of the default.
+    ///
+    /// Its HTTP client is used for every segment and acknowledgement request,
+    /// coordinator-hosted ones included, and follows redirects as that client
+    /// is configured to. Its retry policy is replaced by the client's
+    /// [`retry_policy`](Self::retry_policy) at [`build`](Self::build), so one
+    /// policy governs page and segment fetches alike.
     #[cfg(feature = "spooling")]
     pub fn segment_fetcher(mut self, segment_fetcher: SegmentFetcher) -> Self {
         self.segment_fetcher = Some(segment_fetcher);
@@ -412,67 +419,83 @@ impl ClientBuilder {
             return Err(Error::MissingUser);
         }
 
-        let mut client_builder =
-            reqwest::ClientBuilder::new().timeout(session.client_request_timeout);
-
-        // A root certificate names *the* trust anchor, so it replaces the
-        // platform's roots rather than joining them. Adding to them would leave
-        // a caller who pinned a private CA still accepting whatever any public
-        // CA issued for the same host, and would make verification depend on
-        // what the machine happens to trust.
-        //
-        // `CaOnly` needs an explicit store for a second reason: under rustls,
-        // reqwest refuses to skip hostname verification unless the store was
-        // supplied through `tls_certs_only`. Hence its requirement for a root
-        // certificate, and the error when it has none.
+        // The coordinator's client settings, needed twice: for the client
+        // itself and, with spooling, for segment requests that go back to the
+        // coordinator (see `segment_http_client`).
         let root_cert = self.ssl.as_ref().and_then(|s| s.root_cert.as_ref());
-        if self.tls_verification == TlsVerification::None {
-            client_builder = client_builder.tls_danger_accept_invalid_certs(true);
-        }
-        match (root_cert, self.tls_verification) {
-            (Some(root), mode) => {
-                client_builder = client_builder.tls_certs_only([root.0.clone()]);
-                if mode == TlsVerification::CaOnly {
-                    client_builder = client_builder.tls_danger_accept_invalid_hostnames(true);
+        let coordinator_builder = || -> Result<reqwest::ClientBuilder> {
+            let mut client_builder =
+                reqwest::ClientBuilder::new().timeout(session.client_request_timeout);
+
+            // A root certificate names *the* trust anchor, so it replaces the
+            // platform's roots rather than joining them. Adding to them would leave
+            // a caller who pinned a private CA still accepting whatever any public
+            // CA issued for the same host, and would make verification depend on
+            // what the machine happens to trust.
+            //
+            // `CaOnly` needs an explicit store for a second reason: under rustls,
+            // reqwest refuses to skip hostname verification unless the store was
+            // supplied through `tls_certs_only`. Hence its requirement for a root
+            // certificate, and the error when it has none.
+            if self.tls_verification == TlsVerification::None {
+                client_builder = client_builder.tls_danger_accept_invalid_certs(true);
+            }
+            match (root_cert, self.tls_verification) {
+                (Some(root), mode) => {
+                    client_builder = client_builder.tls_certs_only([root.0.clone()]);
+                    if mode == TlsVerification::CaOnly {
+                        client_builder = client_builder.tls_danger_accept_invalid_hostnames(true);
+                    }
                 }
+                (None, TlsVerification::CaOnly) => {
+                    return Err(Error::Tls(
+                        "TlsVerification::CaOnly requires a root certificate: skipping hostname \
+                         verification under rustls replaces the trust store, so the platform's \
+                         roots are not available. Supply one with Ssl::root_cert."
+                            .to_string(),
+                    ));
+                }
+                // Nothing named, so the platform's roots are the trust store,
+                // which is what a publicly issued coordinator certificate needs.
+                (None, _) => {}
             }
-            (None, TlsVerification::CaOnly) => {
-                return Err(Error::Tls(
-                    "TlsVerification::CaOnly requires a root certificate: skipping hostname \
-                     verification under rustls replaces the trust store, so the platform's \
-                     roots are not available. Supply one with Ssl::root_cert."
-                        .to_string(),
-                ));
+
+            if let Some(identity) = self.ssl.as_ref().and_then(|s| s.identity.as_ref()) {
+                client_builder = client_builder.identity(identity.0.clone());
             }
-            // Nothing named, so the platform's roots are the trust store,
-            // which is what a publicly issued coordinator certificate needs.
-            (None, _) => {}
-        }
 
-        if let Some(identity) = self.ssl.as_ref().and_then(|s| s.identity.as_ref()) {
-            client_builder = client_builder.identity(identity.0.clone());
-        }
+            if let Some(proxy) = &self.proxy {
+                client_builder = client_builder.proxy(proxy.to_reqwest()?);
+            }
+            Ok(client_builder)
+        };
 
-        if let Some(proxy) = &self.proxy {
-            client_builder = client_builder.proxy(proxy.to_reqwest()?);
-        }
-
-        let client = client_builder.build()?;
+        let client = coordinator_builder()?.build()?;
 
         #[cfg(feature = "spooling")]
         let segment_fetcher = {
             let mut fetcher = match self.segment_fetcher {
                 Some(fetcher) => fetcher,
                 None => {
-                    // Not `client.clone()`: segments come from object storage,
-                    // which the coordinator's trust settings do not describe.
+                    // Segments mostly come from object storage, which the
+                    // coordinator's trust settings do not describe.
                     let http = segment_http_client(
                         root_cert,
                         self.tls_verification,
                         self.proxy.as_ref(),
                         session.client_request_timeout,
                     )?;
-                    let mut f = SegmentFetcher::new(http);
+                    // Requests back to the coordinator itself (the ack URI
+                    // always, the segment URI under the proxy retrieval modes
+                    // and on the first hop of a storage redirect) keep the
+                    // coordinator's TLS settings, client certificate included.
+                    // Redirects are followed by the fetcher, one hop at a
+                    // time, so each hop gets the client for its own origin.
+                    let coordinator = coordinator_builder()?
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()?;
+                    let mut f =
+                        SegmentFetcher::new(http).route_coordinator(coordinator, &session.url);
                     if let Some(max_concurrent) = self.max_concurrent_segments {
                         f = f.with_max_concurrent(max_concurrent);
                     }
@@ -499,11 +522,13 @@ impl ClientBuilder {
 }
 
 /// The HTTP client the default [`SegmentFetcher`] downloads spooled segments
-/// with.
+/// with when they are *not* on the coordinator's origin (requests to the
+/// coordinator's own scheme, host and port, such as every ack and proxied
+/// segments, use the coordinator's settings instead).
 ///
-/// Segments are served by object storage (S3, MinIO, GCS, ...) through
-/// presigned URLs, not by the coordinator, so the coordinator's TLS settings
-/// cannot be reused as they are:
+/// Such segments are served by object storage (S3, MinIO, GCS, ...) through
+/// presigned URLs, or by a worker, so the coordinator's TLS settings cannot
+/// be reused as they are:
 ///
 /// - A named root certificate is the coordinator's *whole* trust store, which
 ///   would leave a publicly issued bucket certificate untrusted. Here it is
@@ -516,7 +541,8 @@ impl ClientBuilder {
 ///   altogether, and still applies.
 ///
 /// The client certificate is not presented to object storage. The proxy and
-/// the request timeout carry over.
+/// the request timeout carry over. Redirects are not followed by reqwest: the
+/// fetcher follows them so each hop gets the client for its own origin.
 #[cfg(feature = "spooling")]
 fn segment_http_client(
     root_cert: Option<&crate::ssl::Certificate>,
@@ -525,7 +551,9 @@ fn segment_http_client(
     timeout: Duration,
 ) -> Result<reqwest::Client> {
     let base = || -> Result<reqwest::ClientBuilder> {
-        let mut builder = reqwest::ClientBuilder::new().timeout(timeout);
+        let mut builder = reqwest::ClientBuilder::new()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(proxy) = proxy {
             builder = builder.proxy(proxy.to_reqwest()?);
         }
