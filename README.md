@@ -28,10 +28,10 @@ Fork rationale  :
 ```toml
 # Cargo.toml
 [dependencies]
-trino-rust-client = "0.12.0"
+trino-rust-client = "0.13.0"
 
 # For spooling protocol support
-trino-rust-client = { version = "0.12.0", features = ["spooling"] }
+trino-rust-client = { version = "0.13.0", features = ["spooling"] }
 ```
 
 ### TLS provider
@@ -60,7 +60,7 @@ and pick another provider:
 
 ```toml
 [dependencies]
-trino-rust-client = { version = "0.12.0", default-features = false, features = ["rustls-ring"] }
+trino-rust-client = { version = "0.13.0", default-features = false, features = ["rustls-ring"] }
 ```
 
 Turning the default feature off only pays off if nothing else in the graph
