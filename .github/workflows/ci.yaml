@@ -85,6 +85,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Keep this in sync with `rust-version` in Cargo.toml.
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - name: Check on the MSRV toolchain
         run: cargo check --all-features
