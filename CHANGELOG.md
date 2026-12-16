@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 > Upgrading from 0.12.x? See the [migration guide](MIGRATION.md). Most of this release is upstreamed from the [Stackable fork](https://github.com/stackabletech/trino-rust-client) — thanks Malte Sander (Stackable) and Andrew Kenworthy (Stackable).
 
 ### Added
@@ -191,7 +193,8 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 ## [0.1.0] - 2020-10-01
 - Initial release
 
-[Unreleased]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.13.0...HEAD
+[0.13.0]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.12.0...0.13.0
 [0.12.0]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.11.0...0.12.0
 [0.11.0]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.10.0...0.11.0
 [0.10.0]: https://github.com/nudibranches-tech/trino-rust-client/compare/0.9.3...0.10.0
