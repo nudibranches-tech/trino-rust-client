@@ -46,6 +46,15 @@ none fails with a `compile_error!`.
 | `rustls-ring` | `ring` | none — installed as the process default provider on the first `ClientBuilder::build`, unless one is already installed |
 | `rustls-no-provider` | yours | install a `CryptoProvider` before building a client — `reqwest` panics without one |
 
+#### Post-quantum key exchange
+
+With the default `rustls-aws-lc-rs` backend the hybrid post-quantum key exchange
+`X25519MLKEM768` (X25519 + ML-KEM-768) is offered first in the TLS handshake and
+used whenever the server supports it, falling back to classical groups
+otherwise. `rustls-ring` has no ML-KEM support: it negotiates classical groups
+only. With `rustls-no-provider` the key exchange is whatever the provider you
+install offers.
+
 `aws-lc-rs` pulls in `aws-lc-sys`. To leave it out, turn the default feature off
 and pick another provider:
 

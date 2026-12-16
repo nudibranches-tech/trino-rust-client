@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 - Under `rustls-ring`, `ClientBuilder::build` installs `ring` as the process default rustls provider when none is installed yet, so nothing has to be set up in `main`. A bare `rustls-no-provider` build leaves that to the caller — `reqwest` panics while building its client if no provider is installed
 
 ### Changed
+- Post-quantum TLS by default: `rustls-aws-lc-rs` now enables rustls's `prefer-post-quantum`, so the hybrid `X25519MLKEM768` key exchange is offered first instead of last. `rustls-ring` has no ML-KEM support (classical groups only); with `rustls-no-provider` the key exchange is your provider's. The minimum `rustls` requirement is now 0.23.22
 - **Breaking:** the crate's default features now include `rustls-aws-lc-rs`, and a build with no TLS backend feature fails with a `compile_error!`. `default-features = false` previously still got rustls with `aws-lc-rs` (the feature was hardwired on the `reqwest` dependency); it now has to name a TLS backend feature. See the [migration guide](MIGRATION.md)
 - `Client::execute` makes one HTTP request fewer: the final page is read from its pagination loop instead of being re-fetched
 - Updated the `zstd` requirement (spooling) from 0.13 to 0.14, picking up fixes for published security advisories — thanks Andrew Kenworthy (Stackable)

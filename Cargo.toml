@@ -48,7 +48,11 @@ required-features = ["spooling"]
 default = ["rustls-aws-lc-rs"]
 # TLS backend. Exactly one provider is needed; the default keeps the historical
 # behaviour (reqwest's `rustls` feature, backed by `aws-lc-rs`).
-rustls-aws-lc-rs = ["reqwest/rustls"]
+#
+# Also turns on rustls's `prefer-post-quantum`, which moves the hybrid
+# `X25519MLKEM768` key exchange to the front of the offered groups (reqwest
+# builds rustls with default features off, so rustls offers it last otherwise).
+rustls-aws-lc-rs = ["reqwest/rustls", "dep:rustls", "rustls/prefer-post-quantum"]
 # rustls without a built-in provider: install a `CryptoProvider` yourself before
 # building a `Client`.
 rustls-no-provider = ["reqwest/rustls-no-provider"]
@@ -102,9 +106,9 @@ paste = "1.0.15"
 regex = "1.13.1"
 reqwest = {version = "0.13.4", default-features = false, features = ["json"]}
 # Direct dependency only so `rustls-ring` can install `ring` as the process
-# default provider. Provider-free on purpose: rustls's default features would
+# default provider and `rustls-aws-lc-rs` can enable `prefer-post-quantum`. Provider-free on purpose: rustls's default features would
 # pull `aws-lc-rs` back in.
-rustls = {version = "0.23.4", default-features = false, features = ["std"]}
+rustls = {version = "0.23.22", default-features = false, features = ["std"]}
 serde = {version = "1.0", features = ["derive"]}
 serde_json = "1.0.150"
 thiserror = "2.0.18"
