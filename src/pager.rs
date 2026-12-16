@@ -58,7 +58,7 @@ where
 
         let query_id = res.id.clone();
         let columns = res.columns.clone().unwrap_or_default();
-        let cancel = Some(client.cancel_on_drop(&query_id));
+        let cancel = Some(client.cancel_on_drop(&query_id).await);
 
         Ok(Self {
             client,

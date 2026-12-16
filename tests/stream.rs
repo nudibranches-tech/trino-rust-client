@@ -395,6 +395,82 @@ async fn test_stream_cancels_query_on_early_drop() {
     );
 }
 
+// The drop-time DELETE carries the same session headers as an explicit
+// `cancel`: a gateway that routes or authorises on an extra header, or on
+// `X-Trino-User`, must not reject it.
+#[tokio::test]
+async fn test_drop_cancel_sends_session_headers() {
+    use std::time::Duration;
+
+    let (server, host, port) = make_mock_server().await;
+    let uri = server.uri();
+    let finished = read_fixture("query_result_finished");
+    let stats = finished["stats"].clone();
+    let row = finished["data"][0].clone();
+
+    mount(
+        &server,
+        "POST",
+        "",
+        json!({
+            "id": "c", "infoUri": format!("{uri}/ui"),
+            "nextUri": format!("{uri}/v1/statement/c/1"),
+            "stats": stats.clone(), "warnings": []
+        }),
+    )
+    .await;
+    // Schema + 2 rows + a link to a further page that we never fetch (we drop first).
+    mount(
+        &server,
+        "GET",
+        "/v1/statement/c/1",
+        json!({
+            "id": "c", "infoUri": format!("{uri}/ui"),
+            "nextUri": format!("{uri}/v1/statement/c/2"),
+            "columns": finished["columns"].clone(), "data": [row.clone(), row],
+            "stats": stats, "warnings": []
+        }),
+    )
+    .await;
+    // Cancellation endpoint.
+    Mock::given(method("DELETE"))
+        .and(path("/v1/query/c"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let cli = ClientBuilder::new("alice", host)
+        .port(port)
+        .extra_header("X-Gateway-Tenant", "acme")
+        .build()
+        .unwrap();
+    {
+        let mut stream = cli.stream::<Row>("SELECT * FROM t").await.unwrap();
+        // Pull a single row, leaving the query unfinished, then drop the stream.
+        let _first = stream.next().await.expect("one row").expect("ok");
+    } // <- RowStream dropped here, mid-stream
+
+    // The cancel runs on a spawned fire-and-forget task; poll the mock for it.
+    let mut delete = None;
+    for _ in 0..40 {
+        let reqs = server.received_requests().await.unwrap_or_default();
+        if let Some(r) = reqs.into_iter().find(|r| r.url.path() == "/v1/query/c") {
+            delete = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let delete = delete.expect("dropping an unfinished RowStream should cancel the query");
+    let header = |name: &str| {
+        delete
+            .headers
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    assert_eq!(header("x-gateway-tenant").as_deref(), Some("acme"));
+    assert_eq!(header("x-trino-user").as_deref(), Some("alice"));
+}
+
 #[tokio::test]
 async fn stream_exposes_query_id() {
     let (server, host, port) = make_mock_server().await;

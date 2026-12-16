@@ -290,6 +290,10 @@ pub(crate) struct CancelOnDrop {
     pub(crate) client: reqwest::Client,
     pub(crate) url: String,
     pub(crate) auth: Option<Auth>,
+    /// The session headers [`Client::cancel`] sends too (extra headers,
+    /// `X-Trino-User`, `User-Agent`), captured when the query starts: a gateway
+    /// that routes or authorises on them would otherwise reject the `DELETE`.
+    pub(crate) headers: reqwest::header::HeaderMap,
 }
 
 impl CancelOnDrop {
@@ -301,7 +305,7 @@ impl CancelOnDrop {
     /// token, or an expired one, the coordinator rejects the `DELETE` and times
     /// the query out on its own instead.
     pub(crate) fn authed_req(&self) -> RequestBuilder {
-        let req = self.client.delete(&self.url);
+        let req = self.client.delete(&self.url).headers(self.headers.clone());
         match self.auth.as_ref() {
             Some(Auth::Basic(u, p)) => req.basic_auth(u, p.as_ref()),
             Some(Auth::Jwt(t)) => req.bearer_auth(t),
@@ -797,11 +801,23 @@ impl Client {
 
     /// Everything needed to fire a best-effort cancellation for `query_id`
     /// without borrowing `self`.
-    pub(crate) fn cancel_on_drop(&self, query_id: &str) -> CancelOnDrop {
+    pub(crate) async fn cancel_on_drop(&self, query_id: &str) -> CancelOnDrop {
+        let url = format!("{}v1/query/{}", self.url, query_id);
+        // The same prepared headers as `cancel`. Building the request only
+        // fails on an invalid URL or header, both validated long before here;
+        // degrade to no headers rather than lose the cancellation.
+        let headers = {
+            let session = self.session.read().await;
+            add_prepare_header(self.client.delete(&url), &session)
+                .build()
+                .map(|r| r.headers().clone())
+                .unwrap_or_default()
+        };
         CancelOnDrop {
             client: self.client.clone(),
-            url: format!("{}v1/query/{}", self.url, query_id),
+            url,
             auth: self.auth.clone(),
+            headers,
         }
     }
 
