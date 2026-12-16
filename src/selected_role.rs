@@ -1,6 +1,6 @@
-use lazy_static::lazy_static;
 use regex::Regex;
 use std::fmt::Display;
+use std::sync::LazyLock;
 
 #[derive(Debug, PartialEq)]
 pub enum RoleType {
@@ -15,9 +15,8 @@ pub struct SelectedRole {
     pub role: Option<String>,
 }
 
-lazy_static! {
-    static ref PATTERN: Regex = Regex::new(r"^(ROLE|ALL|NONE)(\{(.*)\})?$").unwrap();
-}
+static PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(ROLE|ALL|NONE)(\{(.*)\})?$").unwrap());
 
 impl SelectedRole {
     pub fn new(ty: RoleType, role: Option<String>) -> Self {

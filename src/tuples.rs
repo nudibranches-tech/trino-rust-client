@@ -3,7 +3,7 @@ use serde::Serialize;
 
 macro_rules! tuple_impls {
     ($($len:expr => ($($n:tt $name:ident)+))+) => {
-        paste::paste! {
+        pastey::paste! {
             $(
                 #[derive(Clone, Debug, Eq, PartialEq)]
                 pub struct [<Tuple $len>]<$($name,)+>($(pub $name,) +);

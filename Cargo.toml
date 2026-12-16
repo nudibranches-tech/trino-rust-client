@@ -10,10 +10,9 @@ flate2 = {workspace = true, optional = true}
 futures = {workspace = true}
 http = {workspace = true}
 iterable = {workspace = true}
-lazy_static = {workspace = true}
 lz4 = {workspace = true, optional = true}
 open = {workspace = true}
-paste = {workspace = true}
+pastey = {workspace = true}
 regex = {workspace = true}
 # network dependencies
 reqwest = {workspace = true}
@@ -99,10 +98,9 @@ flate2 = "1.1.9"
 futures = "0.3.33"
 http = "1.4.2"
 iterable = "0.6"
-lazy_static = "1.5"
 lz4 = "1.28"
 open = "5"
-paste = "1.0.15"
+pastey = "0.2"
 regex = "1.13.1"
 reqwest = {version = "0.13.4", default-features = false, features = ["json"]}
 # Direct dependency only so `rustls-ring` can install `ring` as the process
