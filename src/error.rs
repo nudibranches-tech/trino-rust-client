@@ -1,6 +1,5 @@
 use reqwest::header::HeaderName;
 use reqwest::StatusCode;
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::models::QueryError;
@@ -16,6 +15,12 @@ pub enum Error {
     Forbidden { message: String },
     #[error("basic auth can not be used with http")]
     BasicAuthWithHttp,
+    /// Built without a user and without authentication, so nothing establishes
+    /// the identity: Trino would answer `User must be set`. Give a user with
+    /// [`ClientBuilder::new`](crate::client::ClientBuilder::new), or configure
+    /// authentication.
+    #[error("a client built without a user needs authentication to establish one")]
+    MissingUser,
     #[error("http error, reason: {0}")]
     HttpError(#[source] Box<reqwest::Error>),
     #[error("http not ok, code: {0}, reason: {1}")]
@@ -52,6 +57,17 @@ pub enum Error {
     ReachMaxAttempt(usize),
     #[error("invalid host: {0}")]
     InvalidHost(String),
+    /// An extra header collides with one the client sets itself — every
+    /// `X-Trino-*` header the protocol uses, plus `Authorization`, `User-Agent`
+    /// and `Accept-Encoding`.
+    #[error("reserved header: {0} is managed by the client")]
+    ReservedHeader(String),
+    /// An extra header's name or value is not valid HTTP.
+    #[error("invalid header: {0}")]
+    InvalidHeader(String),
+    /// A proxy URL is malformed or uses an unsupported scheme.
+    #[error("invalid proxy: {0}")]
+    InvalidProxy(String),
     /// An unexpected, internal failure that callers are not expected to handle.
     #[error("internal error: {0}")]
     InternalError(String),
@@ -77,35 +93,6 @@ impl From<QueryError> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// Unused since [`Client::execute`](crate::client::Client::execute) stopped
-/// re-fetching the page its pagination loop had already read.
-#[allow(deprecated)] // for the `stats` field below
-#[deprecated(
-    note = "unused; `Client::execute` reports the last `QueryResult` of its pagination loop. \
-            Scheduled for removal in the next major release."
-)]
-#[derive(Debug, Deserialize)]
-pub struct TrinoRetryResult {
-    pub id: String,
-    #[serde(rename = "infoUri")]
-    pub info_uri: String,
-    pub stats: TrinoStats,
-    pub error: Option<QueryError>,
-    #[serde(rename = "updateType")]
-    pub update_type: Option<String>,
-    #[serde(rename = "updateCount")]
-    pub update_count: Option<u64>,
-}
-
-/// The `stats` of a [`TrinoRetryResult`].
-#[deprecated(
-    note = "unused, alongside `TrinoRetryResult`. Scheduled for removal in the next major release."
-)]
-#[derive(Debug, Deserialize)]
-pub struct TrinoStats {
-    pub state: String,
-}
 
 #[cfg(test)]
 mod tests {

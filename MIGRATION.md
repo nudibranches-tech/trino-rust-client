@@ -3,7 +3,7 @@
 Guidance for upgrading across breaking releases. See [CHANGELOG.md](CHANGELOG.md)
 for the full list of changes.
 
-## Unreleased
+## 0.12.x → 0.13.0
 
 ### `default-features = false` now needs a TLS backend feature
 
@@ -13,6 +13,257 @@ unaffected. Builds with `default-features = false` used to get `aws-lc-rs`
 anyway and now have to add one of those features — `rustls-aws-lc-rs` to keep
 the same backend, `rustls-ring` to drop the `aws-lc-sys` C build. See the
 [README](README.md#tls-provider) for the feature matrix.
+
+### `QueryResultData::into_vec` returns `Result`
+
+It previously returned `Vec<T>`, turning any spooled-segment failure into an
+empty result — silent data loss — and panicking when the `spooling` feature was
+off. It now reports instead.
+
+**Before:**
+
+```rust
+let rows = page.data.unwrap().into_vec();   // silently empty for spooled data
+```
+
+**After:**
+
+```rust
+let rows = page.data.unwrap().into_vec()?;  // Err(Error::Protocol) for spooled data
+```
+
+For queries that may spool, page with `Client::pager` (or use `Client::stream` /
+`Client::get_all`), which resolve segments properly.
+
+### Spooling is opt-in and the encoding is typed
+
+Previously the client advertised `json+zstd` as soon as the `spooling` feature
+was compiled in, with no way to disable it, and an invalid encoding string was
+silently replaced by `json+zstd`.
+
+**Before:**
+
+```rust
+// spooling was on by default; this call only changed the encoding
+let client = ClientBuilder::new("user", "localhost")
+    .spooling_encoding("json+lz4")
+    .build()?;
+```
+
+**After:**
+
+```rust
+use trino_rust_client::spooling::SpoolingEncoding;
+
+// no call => no spooling; the coordinator returns rows inline
+let client = ClientBuilder::new("user", "localhost")
+    .spooling_encoding(SpoolingEncoding::JsonLz4)
+    .build()?;
+
+// from runtime config, convert explicitly:
+let encoding = SpoolingEncoding::try_from(cfg.encoding.as_str())?;
+```
+
+### Spooled-segment decoding takes the uncompressed size
+
+`json+lz4` segments are raw LZ4 blocks, which cannot be decoded without their
+decompressed size. The low-level decoding API now carries it. This only
+affects code that fetches or decodes segments itself; `get_all`, `stream`,
+`pager` and `decode_page` do this for you.
+
+**Before:**
+
+```rust
+use trino_rust_client::spooling::{decode_inline_segment, decompress_segment_bytes};
+
+let bytes: Vec<u8> = fetcher.fetch_segment(&segment).await?;
+let json = decompress_segment_bytes(&bytes, &encoding)?;
+let inline = decode_inline_segment(&data, "json+zstd")?;
+```
+
+**After:**
+
+```rust
+use trino_rust_client::spooling::{decode_inline_segment, decompress_segment_bytes, SegmentBytes};
+
+let seg: SegmentBytes = fetcher.fetch_segment(&segment).await?;
+let json = decompress_segment_bytes(&seg.data, &encoding, seg.uncompressed_size)?;
+
+// the size comes from the segment metadata's `uncompressedSize`
+let size = metadata.uncompressed_size().and_then(|n| usize::try_from(n).ok());
+let inline = decode_inline_segment(&data, "json+zstd", size)?;
+```
+
+`fetch_segments` likewise returns `Vec<SegmentBytes>`. `None` is accepted for
+`json` and `json+zstd` and is an error for `json+lz4`.
+
+### OAuth2 polling is bounded by one deadline
+
+`max_poll_attempts` is removed. Two bounds that could silently disagree became
+one: whichever was smaller won, and with Trino's ~10s long-poll it was always the
+attempt count, capping interactive logins at ~100s regardless of `poll_timeout`.
+
+**Before:**
+
+```rust
+let auth = Auth::new_oauth2().with_poll(10, Duration::from_secs(120));
+```
+
+**After:**
+
+```rust
+// poll_timeout is the whole budget; min_poll_interval paces the loop
+let auth = Auth::new_oauth2_with_config(OAuth2Config {
+    poll_timeout: Duration::from_secs(300),
+    ..Default::default()
+});
+```
+
+The default budget is now 300s (was an effective ~100s).
+
+### `Auth::with_poll` replaced by `OAuth2Config`
+
+`with_poll` constructed a new `OAuth2State` behind a new `Arc`, so it dropped any
+token already acquired and any `Client` holding the previous `Auth` kept the old
+settings. Poll settings are now fixed when the `Auth` is built.
+
+**Before:**
+
+```rust
+let auth = Auth::new_oauth2_with_handler(Arc::new(my_handler))
+    .with_poll(10, Duration::from_secs(120));
+```
+
+**After:**
+
+```rust
+let auth = Auth::new_oauth2_with_config(OAuth2Config {
+    handler: Arc::new(my_handler),
+    poll_timeout: Duration::from_secs(300),
+    ..Default::default()
+});
+```
+
+### `TrinoRetryResult` and `TrinoStats` removed
+
+These modelled the response of a redundant extra request `execute` made after
+draining its pages. That request is gone, and `QueryResult` already carries the
+same information with a richer `stats`.
+
+**Before:**
+
+```rust
+use trino_rust_client::error::TrinoRetryResult;
+
+let result: TrinoRetryResult = /* ... */;
+let count = result.update_count;
+let state = result.stats.state;
+```
+
+**After:**
+
+```rust
+use trino_rust_client::{QueryResult, Row};
+
+let result: QueryResult<Row> = client.get_next(&uri).await?;
+let count = result.update_count;
+let state = result.stats.state;
+```
+
+
+### TLS verification is a three-state enum
+
+`no_verify(bool)` could only express "verify everything" or "verify nothing".
+`TlsVerification::CaOnly` adds JDBC's `SSLVerification=CA` — check the
+certificate chain, skip the hostname — for coordinators reached under a name
+their certificate does not carry.
+
+**Before:**
+
+```rust
+let client = ClientBuilder::new("user", "trino.example.com")
+    .secure(true)
+    .no_verify(true)
+    .build()?;
+```
+
+**After:**
+
+```rust
+use trino_rust_client::TlsVerification;
+
+let client = ClientBuilder::new("user", "trino.example.com")
+    .secure(true)
+    .tls_verification(TlsVerification::None)
+    .build()?;
+```
+
+`no_verify(false)` was the default and has no replacement — drop the call, or
+write `.tls_verification(TlsVerification::Full)` to say so explicitly.
+
+`CaOnly` additionally **requires** a root certificate. rustls only permits
+skipping hostname verification when the trust store is supplied explicitly, and
+supplying it excludes the platform's own roots, so without one the client would
+trust nothing at all. `build` returns `Error::Tls` saying so:
+
+```rust
+let client = ClientBuilder::new("user", "trino.internal")
+    .secure(true)
+    .ssl(Ssl::new().root_cert(Ssl::read_pem(&"/path/root.pem")?))
+    .tls_verification(TlsVerification::CaOnly)
+    .build()?;
+```
+
+### `Ssl` is built, not constructed literally
+
+`Ssl` gained a client-certificate identity, so its fields are private and set
+through builder methods.
+
+**Before:**
+
+```rust
+.ssl(Ssl {
+    root_cert: Some(Ssl::read_pem(&"/path/root.pem")?),
+})
+```
+
+**After:**
+
+```rust
+.ssl(Ssl::new().root_cert(Ssl::read_pem(&"/path/root.pem")?))
+```
+
+To present a client certificate as well:
+
+```rust
+use trino_rust_client::ssl::Identity;
+
+.ssl(Ssl::new()
+    .root_cert(Ssl::read_pem(&"/path/root.pem")?)
+    .identity(Identity::read_pem(&"/path/client.pem")?))
+```
+
+The identity PEM must hold the certificate chain followed by a PKCS#8 private
+key. PKCS#12 and JKS are not supported — the crate builds `reqwest` on rustls.
+
+### A root certificate replaces the platform's roots
+
+`Ssl::root_cert` used to be *added* to the platform's trust store under
+`TlsVerification::Full`, so the coordinator connection still accepted any chain
+a public CA had issued for the host. The named certificate is now the whole
+trust store for the coordinator connection.
+
+Nothing changes for a coordinator with a publicly issued certificate and no
+root certificate configured. If you relied on a named root *and* the platform's
+roots together, drop the root certificate (a public chain) or name the CA that
+actually issues the coordinator's certificate (a private chain).
+
+Spooled segments on another origin are not affected by the pin: with the
+`spooling` feature, segments served by object storage or a worker are fetched
+under the platform's roots plus the named certificate, always with hostname
+verification (only `TlsVerification::None` turns it off there). Requests to the
+coordinator's own origin (acknowledgements, proxied segments) keep the
+coordinator's settings.
 
 ## 0.11.0 → 0.12.0
 
@@ -131,8 +382,9 @@ On a `401` Bearer challenge the client presents the login URL (opens a
 browser and prints it to stderr by default; supply a custom `RedirectHandler`
 via `Auth::new_oauth2_with_handler` to change that), polls the Trino token
 endpoint, and retries the request with the bearer token once the user
-completes the login. The token is cached in-memory for the life of the
-`Client`.
+completes the login. The token is cached in the `Auth` value, not globally:
+clients built from clones of one `Auth` share a single login, while a second
+`Auth::new_oauth2()` triggers a second one.
 
 ## 0.10.x → 0.11.0
 

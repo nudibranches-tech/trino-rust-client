@@ -32,6 +32,9 @@ zstd = {workspace = true, optional = true}
 [dev-dependencies]
 dotenvy = "0.15"
 maplit = "1.0"
+# A TLS server for `tests/spooling_segment_tls.rs`. `ring` only: it must not
+# pull `aws-lc-rs` into the rustls-ring / rustls-no-provider graphs.
+rustls = {workspace = true, features = ["ring"]}
 # The library itself only needs a minimal tokio; tests and examples need the
 # runtime, macros and timers.
 tokio = {workspace = true, features = ["macros", "rt-multi-thread", "time"]}

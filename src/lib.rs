@@ -47,6 +47,14 @@
 //! - [`Row`] — a dynamically-typed row when the schema is not known at compile
 //!   time; pair it with [`DataSet`] to keep the column metadata.
 //!
+//! # Session state
+//!
+//! `USE`, `SET SESSION` and `SET ROLE` change state on the coordinator, which
+//! reports each change back on the response. The client tracks it; read the
+//! result with [`Client::session_snapshot`](client::Client::session_snapshot) —
+//! after `USE postgresql.public` that is where the current catalog and schema
+//! live, not in whatever was configured on the builder.
+//!
 //! # Error handling
 //!
 //! All fallible calls return [`error::Error`]. A query failure from the
@@ -56,10 +64,16 @@
 //!
 //! # Cargo features
 //!
-//! - `spooling` — support Trino's spooling protocol for large result sets
-//!   (segments fetched from object storage), enabling
-//!   [`ClientBuilder::spooling_encoding`](client::ClientBuilder::spooling_encoding)
-//!   and related options.
+//! - `spooling` — support for Trino's spooling protocol, where large result sets
+//!   are written to object storage as segments and fetched by the client.
+//!   Enabling the feature does **not** by itself change the wire protocol:
+//!   spooling is requested per client with
+//!   [`ClientBuilder::spooling_encoding`](client::ClientBuilder::spooling_encoding).
+//!   Spooled results are resolved by [`Client::get_all`](client::Client::get_all),
+//!   [`Client::stream`](client::Client::stream) and
+//!   [`Client::pager`](client::Client::pager) — not by
+//!   [`QueryResultData::into_vec`](models::QueryResultData::into_vec), which has
+//!   neither the HTTP client nor the column metadata that decoding requires.
 //!
 //! ## TLS backend
 //!
@@ -113,6 +127,8 @@ pub mod error;
 
 mod header;
 pub mod models;
+pub mod pager;
+pub mod proxy;
 #[cfg(feature = "spooling")]
 pub mod spooling;
 
@@ -125,7 +141,15 @@ pub mod transaction;
 pub mod tuples;
 pub mod types;
 
+/// Re-exported from [`chrono_tz`] so callers of
+/// [`ClientBuilder::timezone`](client::ClientBuilder::timezone) do not need to
+/// depend on it directly.
+pub use chrono_tz::Tz;
 pub use client::*;
 pub use models::*;
+pub use pager::QueryPager;
+pub use proxy::Proxy;
+pub use session::SessionSnapshot;
+pub use ssl::{Identity, TlsVerification};
 pub use trino_rust_client_macros::*;
 pub use types::*;

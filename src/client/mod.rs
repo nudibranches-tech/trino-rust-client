@@ -1,8 +1,3 @@
-use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use std::time::Duration;
-
 use backon::ExponentialBuilder;
 use backon::Retryable;
 use futures::Stream;
@@ -11,6 +6,8 @@ use http::StatusCode;
 use iterable::*;
 use reqwest::header::HeaderValue;
 use reqwest::{RequestBuilder, Response, Url};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::sync::RwLock;
 use tracing::*;
 
@@ -18,24 +15,26 @@ use crate::auth::Auth;
 use crate::build_dataset;
 use crate::error::{Error, Result};
 use crate::header::*;
-use crate::models::Column;
-use crate::models::QueryResultData;
 #[cfg(feature = "spooling")]
 use crate::models::SpooledData;
+use crate::models::{Column, QueryResultData};
+use crate::pager::QueryPager;
 use crate::retry::RetryPolicy;
 use crate::selected_role::SelectedRole;
-use crate::session::{Session, SessionBuilder};
+use crate::session::{Session, SessionSnapshot};
 #[cfg(feature = "spooling")]
 use crate::spooling::decompress_segment_bytes;
 #[cfg(feature = "spooling")]
 use crate::spooling::{SegmentFetcher, SpoolingEncoding};
-use crate::ssl::Ssl;
 use crate::transaction::TransactionId;
 use crate::{DataSet, QueryResult, Row, Trino};
 
+mod builder;
+
+pub use builder::ClientBuilder;
+
 // TODO:
 // allow_redirects
-// proxies
 
 /// A configured Trino client.
 ///
@@ -54,35 +53,6 @@ pub struct Client {
     segment_fetcher: SegmentFetcher,
 }
 
-/// Builder for a [`Client`].
-///
-/// Start with [`ClientBuilder::new`], chain the setters you need, then call
-/// [`build`](ClientBuilder::build).
-///
-/// ```no_run
-/// # use trino_rust_client::client::ClientBuilder;
-/// # fn run() -> Result<(), Box<dyn std::error::Error>> {
-/// let client = ClientBuilder::new("user", "trino.example.com")
-///     .port(8443)
-///     .secure(true)
-///     .catalog("hive")
-///     .schema("default")
-///     .build()?;
-/// # Ok(()) }
-/// ```
-pub struct ClientBuilder {
-    session: SessionBuilder,
-    auth: Option<Auth>,
-    auth_http_insecure: bool,
-    retry: RetryPolicy,
-    ssl: Option<Ssl>,
-    no_verify: bool,
-    #[cfg(feature = "spooling")]
-    segment_fetcher: Option<SegmentFetcher>,
-    #[cfg(feature = "spooling")]
-    max_concurrent_segments: Option<usize>,
-}
-
 /// Outcome of a statement run with [`Client::execute`].
 #[derive(Debug)]
 pub struct ExecuteResult {
@@ -94,264 +64,45 @@ pub struct ExecuteResult {
     pub update_count: Option<u64>,
 }
 
-impl ClientBuilder {
-    /// Start building a client for the given Trino `user` and `host`.
-    ///
-    /// Defaults: port 8080, plain HTTP, no authentication. Use the setters to
-    /// change them, then call [`build`](ClientBuilder::build).
-    pub fn new(user: impl ToString, host: impl ToString) -> Self {
-        let builder = SessionBuilder::new(user, host);
-        Self {
-            session: builder,
-            auth: None,
-            auth_http_insecure: false,
-            retry: RetryPolicy::default(),
-            ssl: None,
-            no_verify: false,
-            #[cfg(feature = "spooling")]
-            segment_fetcher: None,
-            #[cfg(feature = "spooling")]
-            max_concurrent_segments: None,
-        }
-    }
-
-    pub fn port(mut self, s: u16) -> Self {
-        self.session.port = s;
-        self
-    }
-
-    pub fn secure(mut self, s: bool) -> Self {
-        self.session.secure = s;
-        self
-    }
-
-    pub fn no_verify(mut self, nv: bool) -> Self {
-        self.no_verify = nv;
-        self
-    }
-
-    pub fn source(mut self, s: impl ToString) -> Self {
-        self.session.source = s.to_string();
-        self
-    }
-
-    pub fn trace_token(mut self, s: impl ToString) -> Self {
-        self.session.trace_token = Some(s.to_string());
-        self
-    }
-
-    pub fn client_tags(mut self, s: HashSet<String>) -> Self {
-        self.session.client_tags = s;
-        self
-    }
-
-    pub fn client_tag(mut self, s: impl ToString) -> Self {
-        self.session.client_tags.insert(s.to_string());
-        self
-    }
-
-    pub fn client_info(mut self, s: impl ToString) -> Self {
-        self.session.client_info = Some(s.to_string());
-        self
-    }
-
-    pub fn catalog(mut self, s: impl ToString) -> Self {
-        self.session.catalog = Some(s.to_string());
-        self
-    }
-
-    pub fn schema(mut self, s: impl ToString) -> Self {
-        self.session.schema = Some(s.to_string());
-        self
-    }
-
-    pub fn path(mut self, s: impl ToString) -> Self {
-        self.session.path = Some(s.to_string());
-        self
-    }
-
-    pub fn resource_estimates(mut self, s: HashMap<String, String>) -> Self {
-        self.session.resource_estimates = s;
-        self
-    }
-
-    pub fn resource_estimate(mut self, k: impl ToString, v: impl ToString) -> Self {
-        self.session
-            .resource_estimates
-            .insert(k.to_string(), v.to_string());
-        self
-    }
-
-    pub fn properties(mut self, s: HashMap<String, String>) -> Self {
-        self.session.properties = s;
-        self
-    }
-
-    pub fn property(mut self, k: impl ToString, v: impl ToString) -> Self {
-        self.session.properties.insert(k.to_string(), v.to_string());
-        self
-    }
-
-    pub fn prepared_statements(mut self, s: HashMap<String, String>) -> Self {
-        self.session.prepared_statements = s;
-        self
-    }
-
-    pub fn prepared_statement(mut self, k: impl ToString, v: impl ToString) -> Self {
-        self.session
-            .prepared_statements
-            .insert(k.to_string(), v.to_string());
-        self
-    }
-
-    pub fn extra_credentials(mut self, s: HashMap<String, String>) -> Self {
-        self.session.extra_credentials = s;
-        self
-    }
-
-    pub fn extra_credential(mut self, k: impl ToString, v: impl ToString) -> Self {
-        self.session
-            .extra_credentials
-            .insert(k.to_string(), v.to_string());
-        self
-    }
-
-    pub fn transaction_id(mut self, s: TransactionId) -> Self {
-        self.session.transaction_id = s;
-        self
-    }
-
-    pub fn client_request_timeout(mut self, s: Duration) -> Self {
-        self.session.client_request_timeout = s;
-        self
-    }
-
-    pub fn compression_disabled(mut self, s: bool) -> Self {
-        self.session.compression_disabled = s;
-        self
-    }
-
-    #[cfg(feature = "spooling")]
-    pub fn segment_fetcher(mut self, segment_fetcher: SegmentFetcher) -> Self {
-        self.segment_fetcher = Some(segment_fetcher);
-        self
-    }
-
-    #[cfg(feature = "spooling")]
-    /// Set the maximum number of concurrent segment fetches
-    /// Default is based on available CPU parallelism (minimum 1)
-    pub fn max_concurrent_segments(mut self, count: usize) -> Self {
-        self.max_concurrent_segments = Some(count);
-        self
-    }
-
-    #[cfg(feature = "spooling")]
-    /// Set the spooling encoding format. Supported values: "json", "json+zstd", "json+lz4".
-    /// Defaults to "json+zstd" if not specified.
-    pub fn spooling_encoding(mut self, encoding: impl ToString) -> Self {
-        let encoding_str = encoding.to_string();
-
-        match SpoolingEncoding::try_from(encoding_str.as_str()) {
-            Ok(_) => {
-                self.session.spooling_encoding = Some(encoding_str);
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "Invalid spooling encoding '{}', using default 'json+zstd'. Valid values: json, json+zstd, json+lz4",
-                    encoding_str
-                );
-                self.session.spooling_encoding = Some("json+zstd".to_string());
-            }
-        }
-
-        self
-    }
-
-    ////////////////////////////////////////////////////////////////////////////////////////////////
-
-    pub fn auth(mut self, s: Auth) -> Self {
-        self.auth = Some(s);
-        self
-    }
-
-    pub fn auth_http_insecure(mut self, ahi: bool) -> Self {
-        self.auth_http_insecure = ahi;
-        self
-    }
-
-    pub fn max_attempt(mut self, s: usize) -> Self {
-        self.retry.max_retries = s;
-        self
-    }
-
-    /// Set the full retry/backoff policy for transient failures.
-    pub fn retry_policy(mut self, policy: RetryPolicy) -> Self {
-        self.retry = policy;
-        self
-    }
-
-    pub fn ssl(mut self, ssl: Ssl) -> Self {
-        self.ssl = Some(ssl);
-        self
-    }
-
-    pub fn build(self) -> Result<Client> {
-        crate::tls::prepare_crypto_provider();
-
-        let session = self.session.build()?;
-        let retry = self.retry.clone();
-
-        if (self.auth.is_some() && session.url.scheme() == "http") && !self.auth_http_insecure {
-            return Err(Error::BasicAuthWithHttp);
-        }
-
-        let mut client_builder =
-            reqwest::ClientBuilder::new().timeout(session.client_request_timeout);
-
-        if self.no_verify {
-            client_builder = client_builder.danger_accept_invalid_certs(true);
-        }
-
-        if let Some(ssl) = &self.ssl {
-            if let Some(root) = &ssl.root_cert {
-                client_builder = client_builder.add_root_certificate(root.0.clone());
-            }
-        }
-
-        let client = client_builder.build()?;
-
-        #[cfg(feature = "spooling")]
-        let segment_fetcher = self.segment_fetcher.unwrap_or_else(|| {
-            let mut fetcher = SegmentFetcher::new(client.clone());
-            if let Some(max_concurrent) = self.max_concurrent_segments {
-                fetcher = fetcher.with_max_concurrent(max_concurrent);
-            }
-            fetcher
-        });
-
-        let cli = Client {
-            auth: self.auth,
-            url: session.url.clone(),
-            session: RwLock::new(session),
-            client,
-            retry,
-            #[cfg(feature = "spooling")]
-            segment_fetcher,
-        };
-
-        Ok(cli)
-    }
-}
-
 fn add_prepare_header(mut builder: RequestBuilder, session: &Session) -> RequestBuilder {
-    //FIXME : set trino user from jwt ?
-    builder = builder.header(HEADER_USER, &session.user);
+    // Validated at build time not to collide with any header set below.
+    for (k, v) in &session.extra_headers {
+        builder = builder.header(k, v);
+    }
+    // The session user is who the statement runs as. Authentication still uses
+    // the connection principal, so the two differing is impersonation, which
+    // the coordinator only permits if that principal holds `impersonate`.
+    //
+    // With neither set the header is omitted, and Trino takes the user from the
+    // authenticated identity instead. That is the correct shape for interactive
+    // OAuth 2.0: the identity provider decides who you are, and sending a name
+    // that disagrees with it is read as an impersonation attempt rather than
+    // ignored -- so a header we invented would be refused for the user's own
+    // account.
+    if let Some(user) = session.session_user.as_ref().or(session.user.as_ref()) {
+        builder = builder.header(HEADER_USER, user);
+    }
     // TODO: difference with session.source?
     builder = builder.header(USER_AGENT, "trino-rust-client");
     if session.compression_disabled {
         builder = builder.header(ACCEPT_ENCODING, "identity")
     }
     builder
+}
+
+/// Capabilities the client always advertises. Both are load-bearing — the type
+/// decoder relies on `PARAMETRIC_DATETIME` and the session path on `PATH` — so
+/// callers can only add to this set, never replace it.
+const BUILTIN_CLIENT_CAPABILITIES: [&str; 2] = ["PARAMETRIC_DATETIME", "PATH"];
+
+/// The `X-Trino-Client-Capabilities` value: the built-ins unioned with any
+/// configured extras, sorted so the header is deterministic.
+fn client_capabilities_value(session: &Session) -> String {
+    let mut caps: Vec<&str> = BUILTIN_CLIENT_CAPABILITIES.to_vec();
+    caps.extend(session.client_capabilities.iter().map(String::as_str));
+    caps.sort_unstable();
+    caps.dedup();
+    caps.join(",")
 }
 
 fn add_session_header(mut builder: RequestBuilder, session: &Session) -> RequestBuilder {
@@ -384,7 +135,9 @@ fn add_session_header(mut builder: RequestBuilder, session: &Session) -> Request
     if let Some(v) = &session.timezone {
         builder = builder.header(HEADER_TIME_ZONE, v.to_string())
     }
-    // TODO: add locale
+    if let Some(v) = &session.locale {
+        builder = builder.header(HEADER_LANGUAGE, v);
+    }
     builder = add_header_map(builder, HEADER_SESSION, &session.properties);
     builder = add_header_map(
         builder,
@@ -406,13 +159,16 @@ fn add_session_header(mut builder: RequestBuilder, session: &Session) -> Request
         &session.prepared_statements,
     );
     builder = builder.header(HEADER_TRANSACTION, session.transaction_id.as_header_value());
-    builder = builder.header(HEADER_CLIENT_CAPABILITIES, "PATH,PARAMETRIC_DATETIME");
+    builder = builder.header(
+        HEADER_CLIENT_CAPABILITIES,
+        client_capabilities_value(session),
+    );
 
-    // Add spooling header when feature is enabled
+    // Advertise the spooling protocol only when explicitly opted in.
     #[cfg(feature = "spooling")]
     {
-        if let Some(encoding) = &session.spooling_encoding {
-            builder = builder.header(HEADER_SPOOLING, encoding);
+        if let Some(encoding) = session.spooling_encoding {
+            builder = builder.header(HEADER_SPOOLING, encoding.as_str());
         }
     }
 
@@ -503,7 +259,7 @@ fn transient_status(code: &StatusCode) -> bool {
 /// `GET nextUri`). Any transient failure is safe to retry: gateway/availability
 /// responses (HTTP 502/503/504) and low-level connect/timeout errors. Query,
 /// decode, protocol and other errors are terminal.
-fn need_retry_fetch(e: &Error) -> bool {
+pub(crate) fn need_retry_fetch(e: &Error) -> bool {
     match e {
         Error::HttpError(e) => {
             e.is_timeout() || e.is_connect() || e.status().as_ref().is_some_and(transient_status)
@@ -530,10 +286,46 @@ fn need_retry_submit(e: &Error) -> bool {
 
 /// Everything needed to fire a best-effort query cancellation from
 /// [`RowStream`]'s `Drop`, without borrowing the [`Client`].
-struct CancelOnDrop {
-    client: reqwest::Client,
-    url: String,
-    auth: Option<Auth>,
+pub(crate) struct CancelOnDrop {
+    pub(crate) client: reqwest::Client,
+    pub(crate) url: String,
+    pub(crate) auth: Option<Auth>,
+    /// The session headers [`Client::cancel`] sends too (extra headers,
+    /// `X-Trino-User`, `User-Agent`), captured when the query starts: a gateway
+    /// that routes or authorises on them would otherwise reject the `DELETE`.
+    pub(crate) headers: reqwest::header::HeaderMap,
+}
+
+impl CancelOnDrop {
+    /// The cancellation `DELETE`, with authentication applied.
+    ///
+    /// This runs detached from the [`Client`], so unlike [`Client::auth_req`] +
+    /// [`Client::send`] it can only use an already-cached OAuth2 token — a
+    /// cancellation must never trigger an interactive login. With no cached
+    /// token, or an expired one, the coordinator rejects the `DELETE` and times
+    /// the query out on its own instead.
+    pub(crate) fn authed_req(&self) -> RequestBuilder {
+        let req = self.client.delete(&self.url).headers(self.headers.clone());
+        match self.auth.as_ref() {
+            Some(Auth::Basic(u, p)) => req.basic_auth(u, p.as_ref()),
+            Some(Auth::Jwt(t)) => req.bearer_auth(t),
+            Some(Auth::OAuth2(state)) => match state.cached_token() {
+                Some(t) => req.bearer_auth(t),
+                None => req,
+            },
+            _ => req,
+        }
+    }
+
+    /// Best-effort `DELETE` of the query. Requires an active Tokio runtime;
+    /// silently does nothing if there is none (e.g. drop outside a runtime).
+    pub(crate) fn spawn_fire(self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = self.authed_req().send().await;
+            });
+        }
+    }
 }
 
 /// A lazy stream of query rows, with the result columns resolved up front.
@@ -556,7 +348,12 @@ struct CancelOnDrop {
 /// at drop time.
 pub struct RowStream<'a, T> {
     columns: Vec<Column>,
+    query_id: String,
     cancel: Option<CancelOnDrop>,
+    /// Used by `cancel` so an explicit cancellation goes through the same
+    /// authenticated, retried path as `Client::cancel`. `Drop` cannot: it must
+    /// not block on an interactive login, so it keeps using `CancelOnDrop`.
+    client: &'a Client,
     // Entered on every poll so events emitted while streaming (page fetches,
     // segment downloads) carry the query_id — the span from `stream()` itself
     // would otherwise close as soon as the RowStream is handed back.
@@ -569,6 +366,26 @@ impl<T> RowStream<'_, T> {
     /// resolved before the first row is produced.
     pub fn columns(&self) -> &[Column] {
         &self.columns
+    }
+
+    /// The coordinator's query id, usable with [`Client::cancel`].
+    pub fn query_id(&self) -> &str {
+        &self.query_id
+    }
+
+    /// Cancel the query on the coordinator and report whether it succeeded.
+    ///
+    /// Dropping a `RowStream` cancels best-effort without reporting; use this
+    /// when the outcome matters. Unlike `Drop`, this goes through the client's
+    /// normal request path, so it retries under the [`RetryPolicy`] and
+    /// re-authenticates if an OAuth2 token has expired.
+    pub async fn cancel(mut self) -> Result<()> {
+        // Disarm Drop so it does not fire a second, redundant DELETE.
+        if self.cancel.take().is_none() {
+            // Already finished normally — nothing to cancel.
+            return Ok(());
+        }
+        self.client.cancel(&self.query_id).await
     }
 }
 
@@ -592,28 +409,7 @@ impl<T> Drop for RowStream<'_, T> {
         let Some(cancel) = self.cancel.take() else {
             return;
         };
-        // Fire-and-forget; only possible from within a running Tokio runtime.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut req = cancel.client.delete(&cancel.url);
-                if let Some(auth) = &cancel.auth {
-                    req = match auth {
-                        Auth::Basic(u, p) => req.basic_auth(u, p.as_ref()),
-                        Auth::Jwt(t) => req.bearer_auth(t),
-                        // Only ever the cached token: a `Drop` must not block on
-                        // an interactive login, so unlike `Client::auth_req` this
-                        // never runs the OAuth2 flow. With no cached token — or an
-                        // expired one — the cancellation is simply lost and the
-                        // coordinator times the query out on its own.
-                        Auth::OAuth2(state) => match state.cached_token() {
-                            Some(t) => req.bearer_auth(t),
-                            None => req,
-                        },
-                    };
-                }
-                let _ = req.send().await;
-            });
-        }
+        cancel.spawn_fire();
     }
 }
 
@@ -629,8 +425,9 @@ impl Client {
     /// sets.
     ///
     /// Both the Direct and (with the `spooling` feature) Spooled protocols are
-    /// supported. With spooling, rows are still materialized one segment at a
-    /// time rather than for the entire query, keeping peak memory bounded.
+    /// supported. With spooling, each page's segments are fetched concurrently
+    /// and decoded together, so peak memory is bounded by the largest page
+    /// rather than by the whole result set.
     ///
     /// Unlike [`Client::get_all`], this does not reject a query that mixes the
     /// Direct and Spooled protocols across pages; each page is decoded according
@@ -659,95 +456,35 @@ impl Client {
         T: Trino + Send + 'static,
         for<'de> T: serde::Deserialize<'de>,
     {
-        let sql = sql.into();
-
-        // Prime the query until the schema is known: follow pages until one
-        // carries `columns` (or the query finishes without any). Errors on these
-        // early pages are surfaced eagerly.
-        let mut res = self.get_retry::<T>(sql).await?;
+        // The pager primes the query until the schema is known and owns the
+        // per-page decoding (Direct and Spooled alike), so this is a thin
+        // flattening of pages into rows.
+        let mut pager = QueryPager::new(self, sql.into()).await?;
         // Span stored on the RowStream and entered on each `poll_next`, so
         // events emitted while streaming carry the query_id. (Entering it here
         // across the priming `.await`s would be the guard-across-await
         // anti-pattern; priming emits little, so it is left unspanned.)
-        let span = tracing::info_span!("query_stream", query_id = %res.id);
-        loop {
-            if let Some(error) = res.error.take() {
-                return Err(error.into());
-            }
-            if res.columns.is_some() || res.data.is_some() {
-                break;
-            }
-            match res.next_uri.clone() {
-                Some(url) => res = self.get_next_retry::<T>(&url).await?,
-                None => break,
-            }
-        }
-
-        let columns = res.columns.clone().unwrap_or_default();
-
-        // Capture what is needed to cancel the query on early drop, without
-        // borrowing `self` (so the cancel can be spawned as a 'static task).
-        let cancel = Some(CancelOnDrop {
-            client: self.client.clone(),
-            url: format!("{}v1/query/{}", self.url, res.id),
-            auth: self.auth.clone(),
-        });
+        let span = tracing::info_span!("query_stream", query_id = %pager.query_id());
+        let columns = pager.columns().to_vec();
+        let query_id = pager.query_id().to_string();
+        // Hand cancellation to the RowStream so the pager's own Drop stays
+        // inert while it lives inside the stream.
+        let cancel = pager.take_cancel();
 
         let inner = async_stream::try_stream! {
-            // `res` already holds the first schema-bearing page (with its data,
-            // if any); keep decoding from there.
-            let mut res = res;
-            // Track raw columns across pages so later spooled pages can be decoded.
-            #[cfg(feature = "spooling")]
-            let mut raw_columns: Option<Vec<Column>> = res.columns.clone();
-
-            loop {
-                if let Some(error) = res.error.take() {
-                    Err(Error::from(error))?;
-                }
-
-                #[cfg(feature = "spooling")]
-                if raw_columns.is_none() {
-                    raw_columns = res.columns.clone();
-                }
-
-                if let Some(data) = res.data.take() {
-                    match data {
-                        QueryResultData::Direct(rows) => {
-                            for row in rows {
-                                yield row;
-                            }
-                        }
-                        #[cfg(feature = "spooling")]
-                        QueryResultData::Spooled(spooled) => {
-                            let cols = raw_columns.clone().or_else(|| res.columns.clone());
-                            let ds = self.fetch_spooled_data::<T>(spooled, cols).await?;
-                            for row in ds.into_vec() {
-                                yield row;
-                            }
-                        }
-                        #[cfg(not(feature = "spooling"))]
-                        QueryResultData::Spooled(_) => {
-                            Err(Error::Protocol(
-                                "Server sent spooled data but 'spooling' feature is not enabled. \
-                                 Add features = [\"spooling\"] to your trino-rust-client dependency in Cargo.toml.".to_string(),
-                            ))?;
-                        }
-                    }
-                }
-
-                match res.next_uri.take() {
-                    Some(url) => {
-                        res = self.get_next_retry::<T>(&url).await?;
-                    }
-                    None => break,
+            let mut pager = pager;
+            while let Some(rows) = pager.next_page().await? {
+                for row in rows {
+                    yield row;
                 }
             }
         };
 
         Ok(RowStream {
             columns,
+            query_id,
             cancel,
+            client: self,
             span,
             inner: Box::pin(inner),
         })
@@ -764,169 +501,73 @@ impl Client {
         T: Trino + 'static,
         for<'de> T: serde::Deserialize<'de> + serde::Serialize,
     {
-        let res = self.get_retry(sql.into()).await?;
-        tracing::Span::current().record("query_id", res.id.as_str());
+        // One paging implementation for every entry point: the pager primes the
+        // query, caches the column metadata and decodes each page, so a query
+        // whose pages switch between the Direct and Spooled protocols works.
+        let mut pager = QueryPager::new(self, sql.into()).await?;
+        tracing::Span::current().record("query_id", pager.query_id());
 
-        // Store columns from responses (used for Direct protocol DataSet construction)
-        let mut columns = res.columns;
+        let mut all_rows: Vec<T> = Vec::new();
+        while let Some(rows) = pager.next_page().await? {
+            all_rows.extend(rows);
+        }
 
-        match res.data {
-            Some(QueryResultData::Direct(rows)) => {
-                // Direct protocol: accumulate Vec<T>, convert to DataSet at the end
-                let mut all_rows = rows;
+        let columns = match pager.columns() {
+            [] => None,
+            cols => Some(cols.to_vec()),
+        };
+        build_dataset(all_rows, columns)
+    }
 
-                let mut next = res.next_uri;
-                while let Some(url) = &next {
-                    let mut res = self.get_next_retry(url).await?;
-                    next = res.next_uri;
-
-                    // Collect columns from any response that has them
-                    if columns.is_none() {
-                        columns = res.columns.take();
-                    }
-
-                    if let Some(error) = res.error {
-                        return Err(error.into());
-                    }
-
-                    if let Some(data) = res.data {
-                        match data {
-                            QueryResultData::Direct(rows) => {
-                                all_rows.extend(rows);
-                            }
-                            #[cfg(feature = "spooling")]
-                            QueryResultData::Spooled(_) => {
-                                return Err(Error::Protocol(
-                                    "Cannot mix Direct and Spooled protocols in same query".to_string(),
-                                ));
-                            }
-                            #[cfg(not(feature = "spooling"))]
-                            QueryResultData::Spooled(_) => {
-                                return Err(Error::Protocol(
-                                    "Server sent spooled data but 'spooling' feature is not enabled. \
-                                     Add features = [\"spooling\"] to your trino-rust-client dependency in Cargo.toml.".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                build_dataset(all_rows, columns)
-            }
+    /// Decode one result page's data into rows.
+    ///
+    /// A Direct page carries its rows inline and `columns` is ignored. A Spooled
+    /// page carries segment references instead: they are fetched (concurrently,
+    /// honouring the [`RetryPolicy`](crate::retry::RetryPolicy)), decoded against
+    /// `columns` and acknowledged, so the coordinator can release them.
+    ///
+    /// `columns` is the query's column metadata, which a spooled segment needs
+    /// because its values arrive without names or types. Trino may put `columns`
+    /// on a later page than the first, so a caller driving its own paging loop
+    /// keeps the first set it sees and passes it here for every page.
+    ///
+    /// This is the decoder [`QueryPager`] uses. Reach for it when a consumer must
+    /// own its paging loop, as an ODBC driver does, and [`pager`](Self::pager)
+    /// cannot be handed the loop.
+    pub async fn decode_page<T>(
+        &self,
+        data: QueryResultData<T>,
+        columns: Option<&[Column]>,
+    ) -> Result<Vec<T>>
+    where
+        T: Trino + 'static,
+        for<'de> T: serde::Deserialize<'de>,
+    {
+        match data {
+            QueryResultData::Direct(rows) => Ok(rows),
             #[cfg(feature = "spooling")]
-            Some(QueryResultData::Spooled(spooled)) => {
-                let mut dataset = self
-                    .fetch_spooled_data::<T>(spooled, columns.clone())
+            QueryResultData::Spooled(spooled) => {
+                // Decoding is column-directed, so hand over the metadata.
+                let dataset = self
+                    .fetch_spooled_data::<T>(spooled, columns.map(<[Column]>::to_vec))
                     .await?;
-
-                let mut next = res.next_uri;
-                while let Some(url) = &next {
-                    let mut res = self.get_next_retry::<T>(url).await?;
-                    next = res.next_uri;
-
-                    if columns.is_none() {
-                        columns = res.columns.take();
-                    }
-
-                    if let Some(error) = res.error {
-                        return Err(error.into());
-                    }
-
-                    if let Some(data) = res.data {
-                        match data {
-                            QueryResultData::Direct(_) => {
-                                return Err(Error::Protocol(
-                                    "Cannot mix Direct and Spooled protocols in same query".to_string(),
-                                ));
-                            }
-                            QueryResultData::Spooled(spooled) => {
-                                tracing::info!("🗄️  Received SPOOLED protocol data - fetching from S3/MinIO");
-                                let cols_for_spooled = columns.clone().or_else(|| res.columns.take());
-                                let next_dataset = self
-                                    .fetch_spooled_data::<T>(spooled, cols_for_spooled)
-                                    .await?;
-                                dataset.merge(next_dataset);
-                            }
-                        }
-                    }
-                }
-
-                Ok(dataset)
+                Ok(dataset.into_vec())
             }
             #[cfg(not(feature = "spooling"))]
-            Some(QueryResultData::Spooled(_)) => {
+            QueryResultData::Spooled(_) => {
+                let _ = columns;
                 Err(Error::Protocol(
-                    "Server sent spooled data but 'spooling' feature is not enabled. \
-                     Add features = [\"spooling\"] to your trino-rust-client dependency in Cargo.toml.".to_string(),
+                    "server sent spooled data but the 'spooling' feature is not enabled. \
+                     Add features = [\"spooling\"] to your trino-rust-client dependency \
+                     in Cargo.toml."
+                        .to_string(),
                 ))
-            }
-            None => {
-                // No initial data, wait for next response to detect protocol
-                let mut next = res.next_uri;
-                let mut protocol_detected = false;
-                let mut all_rows: Vec<T> = Vec::new();
-                #[cfg(feature = "spooling")]
-                let mut dataset: Option<DataSet<T>> = None;
-
-                while let Some(url) = &next {
-                    let mut res = self.get_next_retry::<T>(url).await?;
-                    next = res.next_uri;
-
-                    if columns.is_none() {
-                        columns = res.columns.take();
-                    }
-
-                    if let Some(error) = res.error {
-                        return Err(error.into());
-                    }
-
-                    if let Some(data) = res.data {
-                        match data {
-                            QueryResultData::Direct(rows) => {
-                                if !protocol_detected {
-                                    protocol_detected = true;
-                                }
-                                all_rows.extend(rows);
-                            }
-                            #[cfg(feature = "spooling")]
-                            QueryResultData::Spooled(spooled) => {
-                                if !protocol_detected {
-                                    protocol_detected = true;
-                                    let cols_for_spooled = columns.clone().or_else(|| res.columns.take());
-                                    dataset = Some(self.fetch_spooled_data::<T>(spooled, cols_for_spooled).await?);
-                                } else {
-                                    let cols_for_spooled = columns.clone().or_else(|| res.columns.take());
-                                    let next_dataset = self.fetch_spooled_data::<T>(spooled, cols_for_spooled).await?;
-                                    if let Some(ref mut ds) = dataset {
-                                        ds.merge(next_dataset);
-                                    }
-                                }
-                            }
-                            #[cfg(not(feature = "spooling"))]
-                            QueryResultData::Spooled(_) => {
-                                return Err(Error::Protocol(
-                                    "Server sent spooled data but 'spooling' feature is not enabled. \
-                                     Add features = [\"spooling\"] to your trino-rust-client dependency in Cargo.toml.".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                #[cfg(feature = "spooling")]
-                if let Some(ds) = dataset {
-                    Ok(ds)
-                } else {
-                    build_dataset(all_rows, columns)
-                }
-                #[cfg(not(feature = "spooling"))]
-                build_dataset(all_rows, columns)
             }
         }
     }
 
     #[cfg(feature = "spooling")]
-    async fn fetch_spooled_data<T: Trino + 'static>(
+    pub(crate) async fn fetch_spooled_data<T: Trino + 'static>(
         &self,
         spooled: SpooledData,
         columns: Option<Vec<crate::models::Column>>,
@@ -945,7 +586,7 @@ impl Client {
     fn decode_segments<T: Trino + 'static>(
         &self,
         encoding: &str,
-        segment_bytes: Vec<Vec<u8>>,
+        segment_bytes: Vec<crate::spooling::SegmentBytes>,
         columns: Option<Vec<crate::models::Column>>,
     ) -> Result<DataSet<T>> {
         let cols = columns.ok_or_else(|| {
@@ -961,8 +602,11 @@ impl Client {
             ))
         })?;
 
-        for bytes in segment_bytes {
-            let json_str = decompress_segment_bytes(&bytes, &encoding)?;
+        for segment in segment_bytes {
+            // The size travels with the bytes because a raw LZ4 block cannot be
+            // decompressed without it, and the segment's metadata is gone by here.
+            let json_str =
+                decompress_segment_bytes(&segment.data, &encoding, segment.uncompressed_size)?;
 
             let mut rows: Vec<Vec<serde_json::Value>> = serde_json::from_str(&json_str)
                 .map_err(|e| Error::Decode(format!("Failed to parse segment JSON: {}", e)))?;
@@ -989,14 +633,15 @@ impl Client {
      * */
     #[tracing::instrument(skip_all, fields(query_id = tracing::field::Empty))]
     pub async fn execute(&self, sql: impl Into<String>) -> Result<ExecuteResult> {
-        // try the sql first
-        let mut res = self.get_retry::<Row>(sql.into()).await?;
+        let mut res = self.get::<Row>(sql.into()).await?;
         tracing::Span::current().record("query_id", res.id.as_str());
 
-        // Trino attempts several times to execute a query before marking it as failed.
-        // At the end, the last response holds the result
-        while let Some(url) = res.next_uri.take() {
-            res = self.get_next_retry::<Row>(&url).await?;
+        // Drive the statement to completion, keeping the terminal page: it
+        // already carries updateType/updateCount/error, so there is nothing to
+        // re-fetch afterwards. Re-fetching used to skip auth and the retry
+        // policy, which made one transient failure fatal to the statement.
+        while let Some(url) = res.next_uri.clone() {
+            res = self.get_next::<Row>(&url).await?;
         }
 
         if let Some(error) = res.error {
@@ -1008,6 +653,20 @@ impl Client {
             update_type: res.update_type,
             update_count: res.update_count,
         })
+    }
+
+    /// The session state as Trino has most recently reported it.
+    ///
+    /// `USE`, `SET SESSION`, `SET ROLE` and `PREPARE` all change state on the
+    /// coordinator, which reports each change back on the response; the client
+    /// tracks it. This is how to read the result — after `USE postgresql.public`,
+    /// `snapshot.catalog` is `postgresql`, not whatever was configured at build
+    /// time.
+    ///
+    /// The snapshot is taken under one read lock, so its fields are mutually
+    /// consistent.
+    pub async fn session_snapshot(&self) -> SessionSnapshot {
+        self.session.read().await.snapshot()
     }
 
     /// The transaction this client's session is currently bound to.
@@ -1140,32 +799,47 @@ impl Client {
         self.retry.backoff()
     }
 
-    async fn get_retry<T>(&self, sql: String) -> Result<QueryResult<T>>
-    where
-        T: Trino + 'static,
-        for<'de> T: serde::Deserialize<'de>,
-    {
-        let result = || async { self.get::<T>(sql.clone()).await };
-
-        // Submission is not idempotent — retry only when definitely not processed.
-        result
-            .retry(self.retry_policy())
-            .when(need_retry_submit)
-            .await
+    /// Everything needed to fire a best-effort cancellation for `query_id`
+    /// without borrowing `self`.
+    pub(crate) async fn cancel_on_drop(&self, query_id: &str) -> CancelOnDrop {
+        let url = format!("{}v1/query/{}", self.url, query_id);
+        // The same prepared headers as `cancel`. Building the request only
+        // fails on an invalid URL or header, both validated long before here;
+        // degrade to no headers rather than lose the cancellation.
+        let headers = {
+            let session = self.session.read().await;
+            add_prepare_header(self.client.delete(&url), &session)
+                .build()
+                .map(|r| r.headers().clone())
+                .unwrap_or_default()
+        };
+        CancelOnDrop {
+            client: self.client.clone(),
+            url,
+            auth: self.auth.clone(),
+            headers,
+        }
     }
 
-    async fn get_next_retry<T>(&self, url: &str) -> Result<QueryResult<T>>
+    /// Submit `sql` and return a [`QueryPager`] that yields one page of rows at
+    /// a time.
+    ///
+    /// Use this when you need rows incrementally *and* need the query to stay
+    /// cancellable — the pager exposes [`QueryPager::query_id`] and
+    /// [`QueryPager::cancel`]. For simple cases prefer [`get_all`](Self::get_all)
+    /// (buffers everything) or [`stream`](Self::stream) (row-at-a-time).
+    ///
+    /// Unlike hand-rolled paging over [`get`](Self::get) / [`get_next`](Self::get_next),
+    /// this resolves spooled result data correctly.
+    #[tracing::instrument(skip_all, fields(query_id = tracing::field::Empty))]
+    pub async fn pager<T>(&self, sql: impl Into<String>) -> Result<QueryPager<'_, T>>
     where
         T: Trino + 'static,
         for<'de> T: serde::Deserialize<'de>,
     {
-        let result = || async { self.get_next(url).await };
-
-        // Page fetches are idempotent GETs — any transient failure is retryable.
-        result
-            .retry(self.retry_policy())
-            .when(need_retry_fetch)
-            .await
+        let pager = QueryPager::new(self, sql.into()).await?;
+        tracing::Span::current().record("query_id", pager.query_id());
+        Ok(pager)
     }
 
     /// Submit `sql` and return the first result page.
@@ -1174,7 +848,29 @@ impl Client {
     /// `next_uri` that you must follow with [`get_next`](Client::get_next) to
     /// retrieve the rest. Most callers should use [`get_all`](Client::get_all)
     /// or [`stream`](Client::stream), which handle pagination.
+    ///
+    /// Retried under the client's [`RetryPolicy`](crate::retry::RetryPolicy), but
+    /// only when the submit was definitely not processed: a connect failure, or a
+    /// 503, which the coordinator sends when it rejects a request without looking
+    /// at it. A timeout or a 502 from an intermediary is ambiguous, since the
+    /// query may already be running, and re-sending it could run a
+    /// non-idempotent statement twice.
     pub async fn get<T>(&self, sql: impl Into<String>) -> Result<QueryResult<T>>
+    where
+        T: Trino + 'static,
+        for<'de> T: serde::Deserialize<'de>,
+    {
+        let sql = sql.into();
+        let attempt = || async { self.get_once::<T>(sql.clone()).await };
+        attempt
+            .retry(self.retry_policy())
+            .when(need_retry_submit)
+            .await
+    }
+
+    /// One `POST /v1/statement`, with no retry. [`get`](Self::get) is the
+    /// retrying entry point every caller should use.
+    async fn get_once<T>(&self, sql: String) -> Result<QueryResult<T>>
     where
         T: Trino + 'static,
         for<'de> T: serde::Deserialize<'de>,
@@ -1182,7 +878,7 @@ impl Client {
         let req = self
             .client
             .post(format!("{}v1/statement", self.url))
-            .body(sql.into());
+            .body(sql);
         let req = {
             let session = self.session.read().await;
             add_session_header(req, &session)
@@ -1200,7 +896,24 @@ impl Client {
 
     /// Fetch the next result page from a `next_uri` returned by a previous
     /// [`get`](Client::get) / `get_next` call.
+    ///
+    /// A page fetch is an idempotent GET, so any transient failure is retried
+    /// under the client's [`RetryPolicy`](crate::retry::RetryPolicy).
     pub async fn get_next<T>(&self, url: &str) -> Result<QueryResult<T>>
+    where
+        T: Trino + 'static,
+        for<'de> T: serde::Deserialize<'de>,
+    {
+        let attempt = || async { self.get_next_once::<T>(url).await };
+        attempt
+            .retry(self.retry_policy())
+            .when(need_retry_fetch)
+            .await
+    }
+
+    /// One `GET` of a `next_uri`, with no retry. [`get_next`](Self::get_next) is
+    /// the retrying entry point every caller should use.
+    async fn get_next_once<T>(&self, url: &str) -> Result<QueryResult<T>>
     where
         T: Trino + 'static,
         for<'de> T: serde::Deserialize<'de>,
@@ -1400,10 +1113,10 @@ mod tests {
     use http::StatusCode;
     use reqwest::header::HeaderValue;
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     use super::*;
     use crate::client::{decode_kv_from_header, need_retry_fetch, need_retry_submit};
     use crate::error::Error;
+    use crate::session::SessionBuilder;
     #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     use crate::transaction::TransactionId;
 
@@ -1413,6 +1126,29 @@ mod tests {
     #[test]
     fn test_build_with_provided_tls_backend() {
         assert!(ClientBuilder::new("user", "localhost").build().is_ok());
+    }
+
+    #[test]
+    fn builtin_capabilities_are_always_present_and_sorted() {
+        let session = SessionBuilder::new("u", "h").build().unwrap();
+        assert_eq!(
+            client_capabilities_value(&session),
+            "PARAMETRIC_DATETIME,PATH"
+        );
+    }
+
+    #[test]
+    fn extra_capabilities_merge_with_the_builtins() {
+        let mut b = SessionBuilder::new("u", "h");
+        // A duplicate of a built-in must not be emitted twice.
+        b.client_capabilities.insert("PATH".to_string());
+        b.client_capabilities
+            .insert("SOME_FUTURE_THING".to_string());
+        let session = b.build().unwrap();
+        assert_eq!(
+            client_capabilities_value(&session),
+            "PARAMETRIC_DATETIME,PATH,SOME_FUTURE_THING"
+        );
     }
 
     #[test]

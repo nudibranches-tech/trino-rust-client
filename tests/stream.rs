@@ -394,3 +394,174 @@ async fn test_stream_cancels_query_on_early_drop() {
         "dropping an unfinished RowStream should cancel the query"
     );
 }
+
+// The drop-time DELETE carries the same session headers as an explicit
+// `cancel`: a gateway that routes or authorises on an extra header, or on
+// `X-Trino-User`, must not reject it.
+#[tokio::test]
+async fn test_drop_cancel_sends_session_headers() {
+    use std::time::Duration;
+
+    let (server, host, port) = make_mock_server().await;
+    let uri = server.uri();
+    let finished = read_fixture("query_result_finished");
+    let stats = finished["stats"].clone();
+    let row = finished["data"][0].clone();
+
+    mount(
+        &server,
+        "POST",
+        "",
+        json!({
+            "id": "c", "infoUri": format!("{uri}/ui"),
+            "nextUri": format!("{uri}/v1/statement/c/1"),
+            "stats": stats.clone(), "warnings": []
+        }),
+    )
+    .await;
+    // Schema + 2 rows + a link to a further page that we never fetch (we drop first).
+    mount(
+        &server,
+        "GET",
+        "/v1/statement/c/1",
+        json!({
+            "id": "c", "infoUri": format!("{uri}/ui"),
+            "nextUri": format!("{uri}/v1/statement/c/2"),
+            "columns": finished["columns"].clone(), "data": [row.clone(), row],
+            "stats": stats, "warnings": []
+        }),
+    )
+    .await;
+    // Cancellation endpoint.
+    Mock::given(method("DELETE"))
+        .and(path("/v1/query/c"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let cli = ClientBuilder::new("alice", host)
+        .port(port)
+        .extra_header("X-Gateway-Tenant", "acme")
+        .build()
+        .unwrap();
+    {
+        let mut stream = cli.stream::<Row>("SELECT * FROM t").await.unwrap();
+        // Pull a single row, leaving the query unfinished, then drop the stream.
+        let _first = stream.next().await.expect("one row").expect("ok");
+    } // <- RowStream dropped here, mid-stream
+
+    // The cancel runs on a spawned fire-and-forget task; poll the mock for it.
+    let mut delete = None;
+    for _ in 0..40 {
+        let reqs = server.received_requests().await.unwrap_or_default();
+        if let Some(r) = reqs.into_iter().find(|r| r.url.path() == "/v1/query/c") {
+            delete = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let delete = delete.expect("dropping an unfinished RowStream should cancel the query");
+    let header = |name: &str| {
+        delete
+            .headers
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    assert_eq!(header("x-gateway-tenant").as_deref(), Some("acme"));
+    assert_eq!(header("x-trino-user").as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn stream_exposes_query_id() {
+    let (server, host, port) = make_mock_server().await;
+    mount_paged_result(&server).await;
+    let cli = client(host, port);
+
+    let stream = cli.stream::<Row>("SELECT * FROM t").await.unwrap();
+    assert_eq!(stream.query_id(), "q");
+}
+
+#[tokio::test]
+async fn stream_cancel_issues_delete() {
+    let (server, host, port) = make_mock_server().await;
+    mount_paged_result(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/query/q"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let cli = client(host, port);
+
+    let mut stream = cli.stream::<Row>("SELECT * FROM t").await.unwrap();
+    let _ = stream.next().await;
+    stream.cancel().await.expect("cancel should succeed");
+
+    let deletes = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == wiremock::http::Method::DELETE)
+        .count();
+    assert_eq!(deletes, 1, "cancel must fire exactly one DELETE");
+}
+
+/// `RowStream::cancel` must behave like `QueryPager::cancel`: an expired OAuth2
+/// token is refreshed and the cancel succeeds. It used to build a detached
+/// request that could only use a cached token, so it returned 401 instead.
+#[tokio::test]
+async fn stream_cancel_reauthenticates_on_expired_token() {
+    use std::sync::Arc;
+    use trino_rust_client::auth::{Auth, RedirectHandler};
+    use trino_rust_client::error::Result as TrinoResult;
+
+    struct NoopHandler;
+    impl RedirectHandler for NoopHandler {
+        fn redirect(&self, _url: &str) -> TrinoResult<()> {
+            Ok(())
+        }
+    }
+
+    let (server, host, port) = make_mock_server().await;
+    let uri = server.uri();
+    mount_paged_result(&server).await;
+
+    // The cancel DELETE rejects the stale token once, then accepts the fresh one.
+    Mock::given(method("DELETE"))
+        .and(path("/v1/query/q"))
+        .respond_with(
+            ResponseTemplate::new(401).append_header(
+                "WWW-Authenticate",
+                format!(
+                    r#"Bearer x_redirect_server="{uri}/redirect", x_token_server="{uri}/token""#
+                )
+                .as_str(),
+            ),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/query/q"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "fresh-token" })))
+        .mount(&server)
+        .await;
+
+    let client = ClientBuilder::new("user", host)
+        .port(port)
+        .auth(Auth::new_oauth2_with_handler(Arc::new(NoopHandler)))
+        .auth_http_insecure(true)
+        .build()
+        .unwrap();
+
+    let mut rows = client.stream::<Row>("SELECT 1").await.unwrap();
+    let _ = rows.next().await;
+    rows.cancel()
+        .await
+        .expect("cancel must re-authenticate and succeed");
+}
