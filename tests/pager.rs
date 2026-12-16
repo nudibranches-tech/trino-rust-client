@@ -199,7 +199,7 @@ async fn pager_fetches_remote_segments_across_pages() {
             .mount(&server)
             .await;
     }
-    Mock::given(method("POST"))
+    Mock::given(method("GET"))
         .and(path("/ack/0"))
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)

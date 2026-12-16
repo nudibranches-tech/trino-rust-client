@@ -53,7 +53,7 @@ async fn a_spooled_page_fetches_and_decodes_its_segments() {
         .respond_with(ResponseTemplate::new(200).set_body_json(segment))
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
+    Mock::given(method("GET"))
         .and(path("/ack/0"))
         .respond_with(ResponseTemplate::new(200))
         .expect(1)

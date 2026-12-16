@@ -41,6 +41,16 @@ fn redact_reqwest_url(e: reqwest::Error) -> Error {
     }
 }
 
+/// Retry predicate for one spooled segment download.
+///
+/// [`need_retry_fetch`] plus a body that failed to arrive in full: a segment
+/// download is an idempotent GET, and reqwest reports a connection dropped
+/// mid-body as a decode/body error. Nothing here decodes JSON from the
+/// response, so such an error is always a transport failure, never bad data.
+fn need_retry_segment(e: &Error) -> bool {
+    need_retry_fetch(e) || matches!(e, Error::HttpError(r) if r.is_body() || r.is_decode())
+}
+
 // Default maximum number of concurrent segment fetches based on CPU count
 fn default_max_concurrent_segments() -> usize {
     thread::available_parallelism()
@@ -116,7 +126,7 @@ impl SegmentFetcher {
                 let fetch = || async { self.fetch_spooled_segment(uri, headers.as_ref()).await };
                 let data = fetch
                     .retry(self.retry.backoff())
-                    .when(need_retry_fetch)
+                    .when(need_retry_segment)
                     .await?;
 
                 // Acknowledgement is best-effort and deliberately not retried.
@@ -232,10 +242,10 @@ impl SegmentFetcher {
         );
 
         // Get response body
-        let compressed_data = response
-            .bytes()
-            .await
-            .map_err(|e| Error::InternalError(format!("Failed to read response body: {}", e)))?;
+        // reqwest attaches the request URL to a body error too, so redact it
+        // like the send error above, and keep it an `HttpError` so a body cut
+        // short by the network is retried (see `need_retry_segment`).
+        let compressed_data = response.bytes().await.map_err(redact_reqwest_url)?;
 
         // Decompress based on Content-Encoding header
         let decompressed_data = match content_encoding.to_lowercase().as_str() {
@@ -270,7 +280,9 @@ impl SegmentFetcher {
     ) -> Result<()> {
         tracing::debug!("Acknowledging segment: {}", redact_uri(ack_uri));
 
-        let mut request = self.http_client.post(ack_uri);
+        // GET, as Trino serves it (`CoordinatorSegmentResource`'s
+        // `@GET /v1/spooled/ack/{identifier}`) and its Java client sends it.
+        let mut request = self.http_client.get(ack_uri);
 
         // Apply headers if provided
         if let Some(headers_map) = headers {
@@ -339,10 +351,17 @@ mod tests {
         assert_eq!(redact_uri(plain), plain);
     }
 
+    /// A reqwest client builder with a crypto provider in place: under
+    /// `rustls-ring` nothing else guarantees one is installed in this process.
+    fn client_builder() -> reqwest::ClientBuilder {
+        crate::tls::prepare_crypto_provider();
+        Client::builder()
+    }
+
     #[tokio::test]
     async fn a_failed_fetch_does_not_print_the_signature() {
         // 192.0.2.0/24 is TEST-NET-1, so this connect cannot succeed.
-        let client = Client::builder()
+        let client = client_builder()
             .connect_timeout(std::time::Duration::from_millis(200))
             .build()
             .unwrap();
@@ -366,5 +385,104 @@ mod tests {
             matches!(err, Error::HttpError(_)),
             "expected Error::HttpError, got {err:?}"
         );
+    }
+
+    /// Serve one HTTP response per connection: the bodies in `bodies` in turn,
+    /// each announcing `Content-Length: 64`, so a short one is cut off when
+    /// the connection closes.
+    fn truncating_server(bodies: Vec<&'static str>) -> u16 {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut bodies = bodies.into_iter();
+            for mut tcp in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf);
+                let body = bodies.next().unwrap_or("");
+                let _ = write!(
+                    tcp,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{body}"
+                );
+                // Dropping `tcp` closes the connection mid-body when short.
+            }
+        });
+        port
+    }
+
+    fn spooled(uri: String, ack_uri: Option<String>) -> Segment {
+        serde_json::from_value(serde_json::json!({
+            "type": "spooled", "uri": uri, "ackUri": ack_uri, "metadata": {}
+        }))
+        .unwrap()
+    }
+
+    fn fast_retry(n: usize) -> RetryPolicy {
+        RetryPolicy {
+            max_retries: n,
+            min_delay: std::time::Duration::from_millis(1),
+            max_delay: std::time::Duration::from_millis(2),
+            jitter: false,
+        }
+    }
+
+    /// A body cut short keeps its error class, is redacted, and is retried.
+    #[tokio::test]
+    async fn a_truncated_body_is_redacted_and_retried() {
+        let full: &'static str = Box::leak(format!("[[1]]{}", " ".repeat(59)).into_boxed_str());
+        let port = truncating_server(vec!["[[1", full]);
+        let mut fetcher = SegmentFetcher::new(client_builder().build().unwrap());
+        fetcher.set_retry_policy(fast_retry(2));
+        let uri = format!("http://127.0.0.1:{port}/s/0?X-Amz-Signature=SUPERSECRETSIGNATURE");
+
+        let got = fetcher.fetch_segment(&spooled(uri, None)).await.unwrap();
+        assert_eq!(got.data.len(), 64, "the retry must deliver the whole body");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_body_does_not_print_the_signature() {
+        let port = truncating_server(vec!["[[1"]);
+        let fetcher = SegmentFetcher::new(client_builder().build().unwrap());
+        let uri = format!("http://127.0.0.1:{port}/s/0?X-Amz-Signature=SUPERSECRETSIGNATURE");
+
+        let err = fetcher.fetch_spooled_segment(&uri, None).await.unwrap_err();
+        let rendered = format!("{err} {err:?}");
+        assert!(
+            !rendered.contains("SUPERSECRETSIGNATURE"),
+            "the presigned signature leaked into the error: {rendered}"
+        );
+        assert!(
+            need_retry_segment(&err),
+            "a truncated body must stay retryable, got {err:?}"
+        );
+    }
+
+    /// Trino serves the acknowledgement as `GET /v1/spooled/ack/{id}`; a POST
+    /// gets a 405 and the segment is never released early.
+    #[tokio::test]
+    async fn the_acknowledgement_is_a_get() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/spooled/download/x"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[[1]]"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/spooled/ack/x"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fetcher = SegmentFetcher::new(client_builder().build().unwrap());
+        let uri = server.uri();
+        let segment = spooled(
+            format!("{uri}/v1/spooled/download/x"),
+            Some(format!("{uri}/v1/spooled/ack/x")),
+        );
+
+        fetcher.fetch_segment(&segment).await.unwrap();
+        server.verify().await;
     }
 }
