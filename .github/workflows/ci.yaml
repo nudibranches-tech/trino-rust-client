@@ -16,7 +16,7 @@ jobs:
         os: [ubuntu-latest]
         rust: [stable, nightly]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install latest ${{ matrix.rust }}
         uses: dtolnay/rust-toolchain@master
@@ -31,7 +31,7 @@ jobs:
         run: cargo check -Z features=dev_dep
 
       - name: Set up Docker Compose
-        uses: docker/setup-compose-action@v1
+        uses: docker/setup-compose-action@v2
 
       - name: Run cargo test (unit tests with spooling feature)
         run: cargo test --workspace --exclude trino-integration-tests --features spooling
@@ -49,7 +49,7 @@ jobs:
         os: [ubuntu-latest]
         rust: [stable, nightly]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install latest ${{ matrix.rust }}
         uses: dtolnay/rust-toolchain@master
@@ -83,7 +83,7 @@ jobs:
     name: Minimum supported Rust version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # Keep this in sync with `rust-version` in Cargo.toml.
       - uses: dtolnay/rust-toolchain@1.89.0
       - name: Check on the MSRV toolchain

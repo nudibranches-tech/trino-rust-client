@@ -22,3 +22,12 @@ updates:
   - "deps:rust"
   commit-message:
     prefix: "build[trino-rust-client-macros]"
+
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+  labels:
+  - "deps:ci"
+  commit-message:
+    prefix: "ci"
