@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 ## [Unreleased]
 
 ### Added
-- Selectable rustls crypto provider through cargo features: `rustls-aws-lc-rs` (default, unchanged behaviour), `rustls-ring` and `rustls-no-provider`. `reqwest`'s `rustls` feature hardwires `aws-lc-rs`, and because cargo features are additive there was no way for a dependent to opt out of the heavy `aws-lc-sys` C build. With `default-features = false, features = ["rustls-ring"]` (or `rustls-no-provider` plus your own `CryptoProvider`), `aws-lc-rs` no longer enters the dependency graph [#70](https://github.com/nudibranches-tech/trino-rust-client/issues/70)
+- Selectable rustls crypto provider through cargo features: `rustls-aws-lc-rs` (default, unchanged behaviour), `rustls-ring` and `rustls-no-provider`. `reqwest`'s `rustls` feature hardwires `aws-lc-rs`, and because cargo features are additive there was no way for a dependent to opt out of the heavy `aws-lc-sys` C build. With `default-features = false, features = ["rustls-ring"]` (or `rustls-no-provider` plus your own `CryptoProvider`), `aws-lc-rs` no longer enters the dependency graph [#70](https://github.com/nudibranches-tech/trino-rust-client/issues/70), thanks @andrehp ([#71](https://github.com/nudibranches-tech/trino-rust-client/pull/71))
 - Under `rustls-ring`, `ClientBuilder::build` installs `ring` as the process default rustls provider when none is installed yet, so nothing has to be set up in `main`. A bare `rustls-no-provider` build leaves that to the caller — `reqwest` panics while building its client if no provider is installed
 
 ### Changed
