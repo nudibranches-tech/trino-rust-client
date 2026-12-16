@@ -258,10 +258,12 @@ root certificate configured. If you relied on a named root *and* the platform's
 roots together, drop the root certificate (a public chain) or name the CA that
 actually issues the coordinator's certificate (a private chain).
 
-Spooled segments are not affected by the pin: with the `spooling` feature they
-are fetched from object storage under the platform's roots plus the named
-certificate, always with hostname verification (only `TlsVerification::None`
-turns it off there).
+Spooled segments on another origin are not affected by the pin: with the
+`spooling` feature, segments served by object storage or a worker are fetched
+under the platform's roots plus the named certificate, always with hostname
+verification (only `TlsVerification::None` turns it off there). Requests to the
+coordinator's own origin (acknowledgements, proxied segments) keep the
+coordinator's settings.
 
 ## 0.11.0 → 0.12.0
 
