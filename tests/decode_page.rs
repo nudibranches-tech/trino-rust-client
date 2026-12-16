@@ -1,6 +1,13 @@
 //! `Client::decode_page` — the one decoder both the pager and an external
 //! consumer with its own paging loop use.
-use serde_json::{json, Value};
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+use serde_json::json;
+#[cfg(feature = "spooling")]
+use serde_json::Value;
 use trino_rust_client::client::ClientBuilder;
 use trino_rust_client::models::QueryResultData;
 use trino_rust_client::Row;

@@ -1,6 +1,11 @@
 //! The spooling protocol must be advertised only when explicitly requested:
 //! Cargo features are additive, so compiling `spooling` (possibly because some
 //! other crate in the graph enabled it) must not change the wire protocol.
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use serde_json::json;
 use trino_rust_client::{client::ClientBuilder, Row};
 use wiremock::matchers::{method, path};

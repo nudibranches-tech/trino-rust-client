@@ -2,6 +2,11 @@
 //! here — `wiremock` serves plain HTTP — so those live in an `#[ignore]`d test
 //! that needs a real HTTPS coordinator. What is testable is that the API
 //! composes and that malformed material is rejected.
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use trino_rust_client::error::Error;
 use trino_rust_client::ssl::{Identity, Ssl};
 use trino_rust_client::{client::ClientBuilder, TlsVerification};

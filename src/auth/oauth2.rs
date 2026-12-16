@@ -429,6 +429,7 @@ mod tests {
     /// A coordinator (or proxy) that answers instantly instead of long-polling
     /// must not burn the whole budget in milliseconds. The floor interval paces
     /// the loop, so the flow keeps polling until the deadline actually elapses.
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     #[tokio::test]
     async fn run_flow_paces_polls_when_server_answers_instantly() {
         use wiremock::matchers::{method, path};
@@ -456,7 +457,7 @@ mod tests {
         };
 
         let started = tokio::time::Instant::now();
-        let err = run_flow(&reqwest::Client::new(), &state, &challenge)
+        let err = run_flow(&test_http_client(), &state, &challenge)
             .await
             .unwrap_err();
         let elapsed = started.elapsed();

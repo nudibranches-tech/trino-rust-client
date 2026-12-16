@@ -1,5 +1,10 @@
 //! Session configuration that `ClientBuilder` can set must actually reach the
 //! wire. Each test asserts the exact header value the coordinator receives.
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use serde_json::json;
 use trino_rust_client::auth::Auth;
 use trino_rust_client::error::Error;

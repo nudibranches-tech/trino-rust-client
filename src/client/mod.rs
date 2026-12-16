@@ -1097,7 +1097,6 @@ mod tests {
     use http::StatusCode;
     use reqwest::header::HeaderValue;
 
-    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
     use super::*;
     use crate::client::{decode_kv_from_header, need_retry_fetch, need_retry_submit};
     use crate::error::Error;

@@ -1,6 +1,11 @@
 //! `USE`, `SET SESSION` and `SET ROLE` change server-side session state, which
 //! the coordinator reports back on the response. The client tracks it; this is
 //! the test that a caller can read the result.
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use serde_json::json;
 use trino_rust_client::selected_role::RoleType;
 use trino_rust_client::{client::ClientBuilder, Row};

@@ -1,6 +1,11 @@
 //! Arbitrary extra headers ride on every request, but may not collide with a
 //! header the client manages: `reqwest` appends rather than replaces, so a
 //! collision would put two values on the wire instead of overriding one.
+
+// Every test here builds a client, which needs a rustls crypto provider — a
+// bring-your-own-provider build (`rustls-no-provider` without `rustls-ring`)
+// has none.
+#![cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use std::collections::HashMap;
 
 use serde_json::json;
