@@ -81,6 +81,18 @@ version = {workspace = true}
 # Build docs on docs.rs with every feature so the spooling API is included.
 all-features = true
 
+# Lean dev builds: line tables keep file:line in backtraces, dependencies and
+# build scripts get no debuginfo. Much smaller target/ and faster links.
+# For a debugger with variable info: CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
+
 [[test]]
 name = "spooling_protocol"
 path = "tests/spooling_protocol.rs"
